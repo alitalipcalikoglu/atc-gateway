@@ -1,4 +1,6 @@
 import { Transform } from 'node:stream';
+import { HeaderRewriter } from './header-rewriter.js';
+import { RetryBudget } from './retry-budget.js';
 import { RouteTable } from './route-table.js';
 
 /** @typedef {import('./types.js').Route} Route */
@@ -26,25 +28,40 @@ const STRIP_FROM_UPSTREAM = new Set(['server', 'x-powered-by']);
 const BODYLESS_STATUS = new Set([204, 205, 304]);
 
 /**
- * Streams one HTTP exchange to an upstream: header hygiene, forwarding headers, body size limit,
- * timeout, circuit breaker failure/success reporting (Stage 9) and a single retry for safe methods.
+ * Streams one HTTP exchange to an upstream: header hygiene and rewrite rules, forwarding headers,
+ * body size limit, timeouts (first byte, body idle), circuit breaker failure/success reporting
+ * (Stage 9) and retries: by default one retry on another upstream for safe methods, or the route's
+ * `retry` policy (idempotent requests, listed triggers, per-route budget).
  */
 export class Proxy {
   static RETRY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
   static CONNECT_ERRORS = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EHOSTUNREACH', 'ETIMEDOUT', 'EAI_AGAIN', 'EPIPE']);
+  static UPSTREAM_CODES = new Set(['UPSTREAM_UNREACHABLE', 'UPSTREAM_TIMEOUT', 'UPSTREAM_ERROR']);
 
   /**
-   * @param {{ serverName: string, defaultTimeoutMs: number, defaultBodyLimit: number }} o
+   * @param {{ serverName: string, defaultTimeoutMs: number, defaultBodyLimit: number, bodyIdleTimeoutMs?: number, budget?: RetryBudget }} o
    */
   constructor(o) {
     this.serverName = o.serverName;
     this.defaultTimeoutMs = o.defaultTimeoutMs;
     this.defaultBodyLimit = o.defaultBodyLimit;
+    this.bodyIdleTimeoutMs = o.bodyIdleTimeoutMs ?? 30_000;
+    this.budget = o.budget ?? new RetryBudget();
   }
 
   /**
-   * Build the header set sent upstream.
-   * @param {import('fastify').FastifyRequest} request
+   * Values the header rewrite placeholders resolve to for this request.
+   * @param {import('./types.js').EdgeRequest} request
+   * @param {Record<string, string>} extra
+   * @returns {import('./header-rewriter.js').HeaderVars}
+   */
+  static vars(request, extra) {
+    return { remoteAddr: request.ip, requestId: String(request.id), host: request.hostname, 'jwt.sub': extra['x-user-id'] ?? '' };
+  }
+
+  /**
+   * Build the header set sent upstream, route rewrite rules applied last.
+   * @param {import('./types.js').EdgeRequest} request
    * @param {Route} route
    * @param {Upstream} upstream
    * @param {Record<string, string>} extra  Gateway-asserted headers (X-User-*, injected auth).
@@ -74,6 +91,7 @@ export class Proxy {
     out.via = `1.1 ${this.serverName}`;
     if (route.injectApiKey) out.authorization = `Bearer ${route.injectApiKey}`;
     Object.assign(out, extra);
+    if (route.headers) HeaderRewriter.applyRequest(route.headers.request, out, Proxy.vars(request, extra));
     return out;
   }
 
@@ -100,8 +118,8 @@ export class Proxy {
    * @param {Route} route
    * @param {UpstreamPool} pool
    * @param {Record<string, string>} extraHeaders
-   * @param {{ onUpstreamError: (u: Upstream, err: Error) => void, onBreakerTransition?: (u: Upstream, from: string, to: string) => void }} hooks
-   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, upstreamMs: number, aborted?: 'client'|'upstream'|'idle' }>}
+   * @param {{ onUpstreamError: (u: Upstream, err: Error) => void, onBreakerTransition?: (u: Upstream, from: string, to: string) => void, onRetry?: (reason: string) => void, onRetryBudgetExhausted?: () => void }} hooks
+   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, upstreamMs: number, retries: number, aborted?: 'client'|'upstream'|'idle' }>}
    */
   async forward(request, reply, route, pool, extraHeaders, hooks) {
     const method = request.method;
@@ -112,12 +130,39 @@ export class Proxy {
     const timeoutMs = route.timeoutMs ?? this.defaultTimeoutMs;
     const path = RouteTable.rewrite(route, request.url.split('?')[0]) + (request.url.includes('?') ? request.url.slice(request.url.indexOf('?')) : '');
     const onTransition = (/** @type {Upstream} */ u, /** @type {import('./upstream-pool.js').Transition} */ t) => hooks.onBreakerTransition?.(u, t.from, t.to);
+    const vars = Proxy.vars(request, extraHeaders);
+
+    // A route retry policy applies to idempotent requests only: safe methods, or a client that made
+    // the request idempotent with Idempotency-Key. Such a request's body is read up front (within
+    // the route's body limit) so it can be replayed.
+    const policy = route.retry;
+    const retrying = policy !== null && (Proxy.RETRY_METHODS.has(method) || request.headers['idempotency-key'] !== undefined);
+    if (retrying) this.budget.request(route.id);
+    const body = retrying && hasBody ? await this.#readBody(request, bodyLimit) : null;
+    let retriesLeft = retrying ? /** @type {import('./types.js').RetryPolicy} */ (policy).attempts : 0;
+    let retries = 0;
+    const budgetAllows = () => {
+      if (retriesLeft <= 0 || !policy) return false;
+      if (this.budget.allows(route.id, policy.budgetPercent)) return true;
+      hooks.onRetryBudgetExhausted?.();
+      return false;
+    };
+    const spend = (/** @type {string} */ reason) => {
+      retriesLeft -= 1;
+      retries += 1;
+      this.budget.spend(route.id);
+      hooks.onRetry?.(reason);
+    };
+    /** @type {((status: number) => boolean)|null} */
+    const retryStatus = retrying && policy ? (status) => policy.on.has(status) && budgetAllows() : null;
 
     /** @type {Upstream[]} */
     const tried = [];
     const upstreamStarted = process.hrtime.bigint();
     for (;;) {
-      const picked = pool.next({ exclude: tried, onTransition, failFast: route.failFast });
+      // With a retry policy a route with fewer upstreams than attempts tries the same ones again.
+      const exclude = retrying && tried.length >= pool.upstreams.length ? [] : tried;
+      const picked = pool.next({ exclude, onTransition, failFast: route.failFast });
       if (!picked) {
         reply.header('retry-after', String(Math.max(1, Math.ceil(pool.cooldownMs / 1000))));
         throw new ProxyError(503, 'NO_UPSTREAM', 'no upstream available');
@@ -125,7 +170,7 @@ export class Proxy {
       const { upstream, attempt } = picked;
       tried.push(upstream);
       try {
-        const result = await this.#attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs });
+        const result = await this.#attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs, body, retryStatus, vars });
         const upstreamMs = Number(process.hrtime.bigint() - upstreamStarted) / 1e6;
         // Stage 9: a response IS an answer, but a 5xx is still evidence the upstream is unhealthy —
         // unlike a connect failure/timeout it never throws, so it has to be classified here instead
@@ -140,36 +185,91 @@ export class Proxy {
         } else {
           pool.succeed(upstream, attempt, { onTransition });
         }
-        return { ...result, upstreamMs };
+        return { ...result, upstreamMs, retries };
       } catch (err) {
-        const e = /** @type {ProxyError & { responded?: boolean, bodyStarted?: boolean }} */ (err);
-        if (e instanceof ProxyError && e.code !== 'UPSTREAM_UNREACHABLE' && e.code !== 'UPSTREAM_TIMEOUT' && e.code !== 'UPSTREAM_ERROR') throw e;
+        const e = /** @type {ProxyError & { responded?: boolean, bodyStarted?: boolean, retryStatus?: number }} */ (err);
+        if (e instanceof ProxyError && e.retryStatus !== undefined) {
+          // The upstream answered a retryable status and the policy has room: the answer was discarded unseen.
+          hooks.onUpstreamError(upstream, new Error(`upstream responded ${e.retryStatus}`));
+          pool.fail(upstream, attempt, { onTransition });
+          spend(String(e.retryStatus));
+          continue;
+        }
+        if (e instanceof ProxyError && !Proxy.UPSTREAM_CODES.has(e.code)) throw e;
         hooks.onUpstreamError(upstream, e);
         pool.fail(upstream, attempt, { onTransition });
+        const failure = e instanceof ProxyError ? e : new ProxyError(502, 'UPSTREAM_UNREACHABLE', 'upstream unreachable');
+        if (retrying && policy) {
+          const trigger = failure.code === 'UPSTREAM_TIMEOUT' ? 504 : 'connect';
+          if (policy.on.has(trigger) && !e.responded && budgetAllows()) { spend(String(trigger)); continue; }
+          throw failure;
+        }
         const retryable = Proxy.RETRY_METHODS.has(method) && !e.bodyStarted && !e.responded && tried.length < pool.upstreams.length;
-        if (!retryable) throw e instanceof ProxyError ? e : new ProxyError(502, 'UPSTREAM_UNREACHABLE', 'upstream unreachable');
+        if (!retryable) throw failure;
       }
     }
   }
 
   /**
+   * Reads a request body into memory (only for requests a retry policy may replay), enforcing the
+   * body limit and the body idle timeout.
+   * @param {import('fastify').FastifyRequest} request
+   * @param {number} bodyLimit
+   * @returns {Promise<Buffer>}
+   */
+  #readBody(request, bodyLimit) {
+    return new Promise((resolve, reject) => {
+      /** @type {Buffer[]} */
+      const chunks = [];
+      let size = 0;
+      let done = false;
+      const end = (/** @type {Error|null} */ err) => {
+        if (done) return;
+        done = true;
+        clearTimeout(idle);
+        request.raw.off('data', onData);
+        if (err) { request.raw.resume(); reject(err); } else resolve(Buffer.concat(chunks));
+      };
+      const idle = setTimeout(() => end(new ProxyError(408, 'REQUEST_BODY_TIMEOUT', `request body sent no data for ${this.bodyIdleTimeoutMs}ms`)), this.bodyIdleTimeoutMs);
+      idle.unref();
+      const onData = (/** @type {Buffer} */ c) => {
+        size += c.length;
+        idle.refresh();
+        if (size > bodyLimit) return end(new ProxyError(413, 'TOO_LARGE', `request body exceeds ${bodyLimit} bytes`));
+        chunks.push(c);
+      };
+      request.raw.on('data', onData);
+      request.raw.once('end', () => end(null));
+      request.raw.once('error', (err) => end(new ProxyError(400, 'BODY_ERROR', `request body error: ${err.message}`)));
+      request.raw.once('close', () => { if (!request.raw.complete) end(new ProxyError(499, 'CLIENT_ABORTED', 'client closed the connection')); });
+    });
+  }
+
+  /**
+   * One attempt against one upstream. Every way it can end settles the promise exactly once: a
+   * response, a connect error, the first-byte timeout, a stalled or aborted request body, a client
+   * that leaves before or during the response, an upstream that stalls or closes mid-body.
    * @param {import('fastify').FastifyRequest} request
    * @param {import('fastify').FastifyReply} reply
    * @param {Route} route
    * @param {Upstream} upstream
    * @param {string} path
    * @param {Record<string, string>} extraHeaders
-   * @param {{ hasBody: boolean, bodyLimit: number, timeoutMs: number }} o
+   * @param {{ hasBody: boolean, bodyLimit: number, timeoutMs: number, body: Buffer|null, retryStatus: ((status: number) => boolean)|null, vars: import('./header-rewriter.js').HeaderVars }} o
    * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, aborted?: 'client'|'upstream'|'idle' }>}
    */
-  #attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs }) {
+  #attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs, body, retryStatus, vars }) {
     return new Promise((resolve, reject) => {
       let bytesIn = 0;
       let settled = false;
       let bodyStarted = false;
+      const idleMs = this.bodyIdleTimeoutMs;
+      /** Client left before the upstream answered: stop waiting for it. */
+      const onClientGone = () => { if (!settled) { req.destroy(); fail(new ProxyError(499, 'CLIENT_ABORTED', 'client closed the connection')); } };
       const fail = (/** @type {ProxyError & { bodyStarted?: boolean }} */ err) => {
         if (settled) return;
         settled = true;
+        reply.raw.off('close', onClientGone);
         err.bodyStarted = bodyStarted;
         reject(err);
       };
@@ -183,6 +283,7 @@ export class Proxy {
         agent: upstream.agent,
         setHost: false,
       });
+      reply.raw.once('close', onClientGone);
       const timer = setTimeout(() => {
         req.destroy(new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream did not respond within ${timeoutMs}ms`));
       }, timeoutMs);
@@ -199,9 +300,19 @@ export class Proxy {
       req.on('response', (res) => {
         clearTimeout(timer);
         if (settled) return res.destroy();
-        settled = true;
         const status = res.statusCode ?? 502;
-        reply.code(status).headers(this.responseHeaders(res.headers));
+        if (retryStatus?.(status)) {
+          // Discarded unseen: the caller retries. The body is drained so the socket can be reused.
+          res.resume();
+          const e = /** @type {ProxyError & { retryStatus?: number }} */ (new ProxyError(502, 'UPSTREAM_ERROR', `upstream responded ${status}`));
+          e.retryStatus = status;
+          return fail(e);
+        }
+        settled = true;
+        reply.raw.off('close', onClientGone);
+        const headers = this.responseHeaders(res.headers);
+        if (route.headers) HeaderRewriter.applyResponse(route.headers.response, headers, vars);
+        reply.code(status).headers(headers);
         let bytesOut = 0;
         let done = false;
         // Every way the exchange can end settles the promise exactly once: a hung promise would mean
@@ -211,16 +322,20 @@ export class Proxy {
           if (done) return;
           done = true;
           clearTimeout(idle);
-          resolve({ upstream, status, bytesIn, bytesOut, aborted });
+          reply.raw.off('close', onReplyClose);
+          resolve({ upstream, status: aborted === 'idle' ? 504 : status, bytesIn, bytesOut, aborted });
         };
-        // The timer above covered time-to-headers only; a body that stalls would otherwise hold the
-        // client and this promise forever. Reset on every chunk.
+        // The timer above covered time-to-headers only; a body that sends nothing for
+        // BODY_IDLE_TIMEOUT_MS is cut (UPSTREAM_IDLE). Reset on every chunk.
         const idle = setTimeout(() => {
           res.destroy();
-          counter.destroy(new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream body stalled for ${timeoutMs}ms`));
+          counter.destroy(new ProxyError(504, 'UPSTREAM_IDLE', `upstream body sent no data for ${idleMs}ms`));
           finish('idle');
-        }, timeoutMs);
+        }, idleMs);
         idle.unref();
+        // The client leaving mid-response: the response socket closes before everything was written.
+        const onReplyClose = () => { if (!reply.raw.writableFinished) { res.destroy(); finish('client'); } };
+        reply.raw.on('close', onReplyClose);
         if (request.method === 'HEAD' || BODYLESS_STATUS.has(status)) {
           res.resume();
           reply.send();
@@ -230,24 +345,36 @@ export class Proxy {
         res.on('error', (err) => { counter.destroy(err); finish('upstream'); });
         res.on('end', () => finish());
         res.on('close', () => { if (!res.complete) counter.destroy(new ProxyError(502, 'UPSTREAM_ERROR', 'upstream closed mid-body')); finish(res.complete ? undefined : 'upstream'); });
-        request.raw.on('close', () => { if (!res.complete) { res.destroy(); finish('client'); } });
         reply.send(res.pipe(counter));
       });
 
       if (!hasBody) return req.end();
+      if (body) {
+        bodyStarted = true;
+        bytesIn = body.length;
+        return req.end(body);
+      }
+      // Streaming upload: counted against the limit as it passes; a client that sends nothing for
+      // BODY_IDLE_TIMEOUT_MS gets 408, one that disconnects mid-body ends the attempt as 499.
+      const uploadIdle = setTimeout(() => meter.destroy(new ProxyError(408, 'REQUEST_BODY_TIMEOUT', `request body sent no data for ${idleMs}ms`)), idleMs);
+      uploadIdle.unref();
       const meter = new Transform({
         transform(chunk, _e, cb) {
           bodyStarted = true;
           bytesIn += chunk.length;
+          uploadIdle.refresh();
           if (bytesIn > bodyLimit) return cb(new ProxyError(413, 'TOO_LARGE', `request body exceeds ${bodyLimit} bytes`));
           cb(null, chunk);
         },
+        flush(cb) { clearTimeout(uploadIdle); cb(); },
       });
       meter.on('error', (err) => {
+        clearTimeout(uploadIdle);
         req.destroy();
         fail(err instanceof ProxyError ? err : new ProxyError(400, 'BODY_ERROR', `request body error: ${err.message}`));
       });
       request.raw.on('error', (err) => meter.destroy(err));
+      request.raw.on('close', () => { if (!request.raw.complete) meter.destroy(new ProxyError(499, 'CLIENT_ABORTED', 'client closed the connection')); });
       request.raw.pipe(meter).pipe(req);
     });
   }

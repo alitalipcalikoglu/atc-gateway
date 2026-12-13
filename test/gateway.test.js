@@ -65,7 +65,7 @@ before(async () => {
   doc.routes.push({ id: 'dead', pathPrefix: '/dead/', upstreams: ['http://127.0.0.1:1'] });
   doc.routes.push({ id: 'ff', pathPrefix: '/ff/', upstreams: ['http://127.0.0.1:1'], failFast: true });
   const routes = RouteTable.parse(doc, routesEnv);
-  const config = testConfig({ METRICS_TOKEN: 'm'.repeat(40), RATE_LIMIT_MAX: '1000', BODY_LIMIT: '10000' });
+  const config = testConfig({ METRICS_TOKEN: 'm'.repeat(40), RATE_LIMIT_MAX: '1000', BODY_LIMIT: '10000', BODY_IDLE_TIMEOUT_MS: '300' });
   api = new GatewayApi({ config, routes, jwt: new JwtVerifier(/** @type {any} */ (routes.jwt)), logger: silentLog });
   app = await api.build();
   await app.ready();
@@ -240,7 +240,7 @@ test('/v1/info reports identity, capabilities and null schemaVersion/serviceCore
     service: 'atc-gateway',
     version: PACKAGE_VERSION,
     apiVersion: 'v1',
-    capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit'],
+    capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence'],
     schemaVersion: null,
     serviceCore: null,
     routesRevision: null,
@@ -304,6 +304,7 @@ test('a client that aborts mid-body and an upstream body that stalls both settle
   assert.equal(await requestsTotal('files', '4xx'), before499 + 1, 'the aborted request is recorded as 499');
 
   const beforeSlow = await requestsTotal('slow', '2xx');
+  const beforeSlow5xx = await requestsTotal('slow', '5xx');
   const t0 = Date.now();
   const outcome = await new Promise((resolve) => {
     const req = request(`${address}/slow/stall`, (res) => {
@@ -315,9 +316,11 @@ test('a client that aborts mid-body and an upstream body that stalls both settle
     req.on('error', (err) => resolve({ got: '', complete: false, err }));
     req.end();
   });
-  assert.ok(Date.now() - t0 < 1_500, 'the stalled body is cut after the route timeout (300 ms), not held forever');
+  assert.ok(Date.now() - t0 < 1_500, 'the stalled body is cut after BODY_IDLE_TIMEOUT_MS (300 ms), not held forever');
   assert.equal(outcome.complete, false, 'the client sees a truncated response, not a clean end');
-  assert.equal(await requestsTotal('slow', '2xx'), beforeSlow + 1, 'the exchange is still counted');
+  for (let i = 0; i < 50 && (await requestsTotal('slow', '5xx')) === beforeSlow5xx; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await requestsTotal('slow', '5xx'), beforeSlow5xx + 1, 'the exchange is settled and counted as 504 UPSTREAM_IDLE');
+  assert.equal(await requestsTotal('slow', '2xx'), beforeSlow);
 });
 
 test('failFast: a route whose only upstream is open answers 503 NO_UPSTREAM with Retry-After instead of riding along', async () => {

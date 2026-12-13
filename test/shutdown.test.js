@@ -8,11 +8,11 @@ import { silentLog, testConfig } from './helpers.js';
 
 const ecosystem = createRequire(import.meta.url)('../ecosystem.config.cjs').apps[0];
 
-test('shutdown: forceExitMs is derived from the upstream timeout and the audit drain budget; PM2 and Docker budgets exceed it', () => {
+test('shutdown: forceExitMs is derived from the upstream timeout, the body idle timeout and the audit drain budget; PM2 and Docker budgets exceed it', () => {
   const c = testConfig();
-  assert.equal(c.forceExitMs, c.upstreamTimeoutMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS);
-  assert.equal(c.forceExitMs, 40_000, 'the default budget the ecosystem comment and READINESS state');
-  assert.equal(testConfig({ UPSTREAM_TIMEOUT_MS: '60000', AUDIT_DRAIN_MS: '20000' }).forceExitMs, 85_000);
+  assert.equal(c.forceExitMs, c.upstreamTimeoutMs + c.bodyIdleTimeoutMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS);
+  assert.equal(c.forceExitMs, 70_000, 'the default budget the ecosystem comment and READINESS state');
+  assert.equal(testConfig({ UPSTREAM_TIMEOUT_MS: '60000', BODY_IDLE_TIMEOUT_MS: '10000', AUDIT_DRAIN_MS: '20000' }).forceExitMs, 95_000, 'regression: a fixed 40 s budget broke as soon as UPSTREAM_TIMEOUT_MS exceeded 35 s');
   assert.ok(ecosystem.kill_timeout > c.forceExitMs, `kill_timeout ${ecosystem.kill_timeout} must exceed forceExitMs ${c.forceExitMs}`);
   assert.equal(ecosystem.wait_ready, true);
   const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');

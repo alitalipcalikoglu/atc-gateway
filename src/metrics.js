@@ -5,7 +5,13 @@ export class Metrics {
   constructor() {
     /** @type {Map<string, { requests: Map<string, number>, latency: number[], latencySum: number, latencyCount: number, bytesIn: number, bytesOut: number, upstreamErrors: number, upstreamLatency: number[], upstreamLatencySum: number, upstreamLatencyCount: number }>} */
     this.routes = new Map();
-    this.gateway = { rateLimited: 0, unauthorized: 0, noRoute: 0, policyDenied: 0, policyUnavailable: 0 };
+    this.gateway = { rateLimited: 0, unauthorized: 0, noRoute: 0, policyDenied: 0, policyUnavailable: 0, routeBusy: 0 };
+    /** Retries sent, by `route\0reason` (502, 503, 504 or connect). @type {Map<string, number>} */
+    this.retries = new Map();
+    /** Retries a policy wanted but the route's budget refused, by route. @type {Map<string, number>} */
+    this.budgetExhausted = new Map();
+    /** Open WebSocket tunnels by route (gauge) and tunnels opened (counter). @type {Map<string, { open: number, total: number }>} */
+    this.ws = new Map();
     this.dependencies = { ratelimit: 0, geo: 0 };
     // Stage 9: transitions are a true counter (cumulative, event-driven — incremented once per
     // actual breaker state change, never reset by a reload). Current state/failure count are NOT
@@ -71,6 +77,31 @@ export class Metrics {
     r.bytesOut += bytesOut;
   }
 
+  /** @param {string} routeId @param {string} reason */
+  retry(routeId, reason) {
+    const key = `${routeId}\0${reason}`;
+    this.retries.set(key, (this.retries.get(key) ?? 0) + 1);
+  }
+
+  /** @param {string} routeId */
+  retryBudgetExhausted(routeId) {
+    this.budgetExhausted.set(routeId, (this.budgetExhausted.get(routeId) ?? 0) + 1);
+  }
+
+  /** @param {string} routeId */
+  wsOpened(routeId) {
+    const w = this.ws.get(routeId) ?? { open: 0, total: 0 };
+    w.open += 1;
+    w.total += 1;
+    this.ws.set(routeId, w);
+  }
+
+  /** @param {string} routeId */
+  wsClosed(routeId) {
+    const w = this.ws.get(routeId);
+    if (w) w.open = Math.max(0, w.open - 1);
+  }
+
   /** @param {string} routeId */
   upstreamError(routeId) {
     this.#route(routeId).upstreamErrors += 1;
@@ -80,9 +111,10 @@ export class Metrics {
    * @param {Map<string, import('./upstream-pool.js').UpstreamPool>} [pools]  Stage 9: read live,
    *   straight off the caller's CURRENT pools — never shadowed internally, so a routes reload that
    *   swaps in fresh pool objects is reflected immediately with nothing to reconcile.
+   * @param {Map<string, number>} [inflight]  Exchanges in flight per route id, read live.
    * @returns {string}
    */
-  render(pools = new Map()) {
+  render(pools = new Map(), inflight = new Map()) {
     const out = [
       '# HELP gateway_requests_total Requests by route and status class.', '# TYPE gateway_requests_total counter',
     ];
@@ -111,6 +143,19 @@ export class Metrics {
       const [routeId, origin, from, to] = key.split('\0');
       out.push(`gateway_breaker_transitions_total{route="${routeId}",upstream="${origin}",from="${from}",to="${to}"} ${n}`);
     }
+    out.push('# HELP gateway_retries_total Retries sent under a route retry policy, by trigger.', '# TYPE gateway_retries_total counter');
+    for (const [key, n] of this.retries) {
+      const [routeId, reason] = key.split('\0');
+      out.push(`gateway_retries_total{route="${routeId}",reason="${reason}"} ${n}`);
+    }
+    out.push('# HELP gateway_retry_budget_exhausted_total Retries refused because the route spent its retry budget for the minute.', '# TYPE gateway_retry_budget_exhausted_total counter');
+    for (const [id, n] of this.budgetExhausted) out.push(`gateway_retry_budget_exhausted_total{route="${id}"} ${n}`);
+    out.push('# HELP gateway_route_inflight Exchanges and open WebSockets in flight per route.', '# TYPE gateway_route_inflight gauge');
+    for (const [id, n] of inflight) out.push(`gateway_route_inflight{route="${id}"} ${n}`);
+    out.push('# HELP gateway_ws_connections Open WebSocket tunnels per route.', '# TYPE gateway_ws_connections gauge');
+    for (const [id, w] of this.ws) out.push(`gateway_ws_connections{route="${id}"} ${w.open}`);
+    out.push('# HELP gateway_ws_connections_total WebSocket tunnels opened per route.', '# TYPE gateway_ws_connections_total counter');
+    for (const [id, w] of this.ws) out.push(`gateway_ws_connections_total{route="${id}"} ${w.total}`);
     out.push('# HELP gateway_bytes_total Body bytes by direction.', '# TYPE gateway_bytes_total counter');
     for (const [id, r] of this.routes) out.push(`gateway_bytes_total{route="${id}",direction="in"} ${r.bytesIn}`, `gateway_bytes_total{route="${id}",direction="out"} ${r.bytesOut}`);
     out.push('# HELP gateway_upstream_errors_total Failed upstream attempts.', '# TYPE gateway_upstream_errors_total counter');
@@ -122,6 +167,7 @@ export class Metrics {
       `gateway_rejected_total{reason="no_route"} ${this.gateway.noRoute}`,
       `gateway_rejected_total{reason="policy"} ${this.gateway.policyDenied}`,
       `gateway_rejected_total{reason="policy_unavailable"} ${this.gateway.policyUnavailable}`,
+      `gateway_rejected_total{reason="route_busy"} ${this.gateway.routeBusy}`,
       '# HELP gateway_dependency_errors_total Failed calls to the ratelimit and geo services (fail-open requests included).', '# TYPE gateway_dependency_errors_total counter',
       `gateway_dependency_errors_total{dependency="ratelimit"} ${this.dependencies.ratelimit}`,
       `gateway_dependency_errors_total{dependency="geo"} ${this.dependencies.geo}`,

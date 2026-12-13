@@ -30,6 +30,8 @@ export class Config {
     this.geo = v.geo;
     this.audit = v.audit;
     this.auditDrainMs = v.auditDrainMs;
+    this.bodyIdleTimeoutMs = v.bodyIdleTimeoutMs;
+    this.dataDir = v.dataDir;
     Object.freeze(this);
   }
 
@@ -48,11 +50,12 @@ export class Config {
   static SHUTDOWN_MARGIN_MS = 5_000;
 
   /**
-   * Force-exit budget of a graceful shutdown: the longest proxied request (`UPSTREAM_TIMEOUT_MS`, time
-   * to the upstream's first byte) plus the audit drain budget plus a margin for the close calls. PM2's
+   * Force-exit budget of a graceful shutdown: the longest wait for an upstream's first byte
+   * (`UPSTREAM_TIMEOUT_MS`), plus the longest silence a body transfer may keep the exchange open
+   * (`BODY_IDLE_TIMEOUT_MS`), plus the audit drain budget, plus a margin for the close calls. PM2's
    * `kill_timeout` in `ecosystem.config.cjs` must exceed it.
    */
-  get forceExitMs() { return this.upstreamTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
+  get forceExitMs() { return this.upstreamTimeoutMs + this.bodyIdleTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   static fromEnv(env = process.env) {
     const r = new EnvReader(env);
@@ -87,6 +90,11 @@ export class Config {
       geo: Config.#service(r, 'GEO', { timeoutMs: r.integer('GEO_TIMEOUT_MS', 300, { min: 50 }), cacheSec: r.integer('GEO_CACHE_SEC', 600, { min: 1 }) }),
       audit: Config.#service(r, 'AUDIT', { sampleSec: r.integer('AUDIT_SAMPLE_SEC', 10, { min: 0, max: 3_600 }) }),
       auditDrainMs: r.integer('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
+      // A request body (client) or response body (upstream) that sends no byte for this long is cut:
+      // 408 REQUEST_BODY_TIMEOUT before the upstream answered, UPSTREAM_IDLE once it did.
+      bodyIdleTimeoutMs: r.integer('BODY_IDLE_TIMEOUT_MS', 30_000, { min: 100, max: 600_000 }),
+      // Where runtime state is kept (breakers.json). Created at startup when missing.
+      dataDir: r.optional('DATA_DIR') || './data',
       serverName,
     });
   }

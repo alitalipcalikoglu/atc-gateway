@@ -165,3 +165,12 @@ test('contract: outbound URLs are https unless ALLOW_INSECURE_URLS=true (service
   assert.equal(RouteTable.parse(doc, env).routes.length, 4);
   assert.throws(() => testConfig({ PORT: '0' }), /ALLOW_EPHEMERAL_PORT/);
 });
+
+test('Config: BODY_IDLE_TIMEOUT_MS and DATA_DIR defaults and validation', () => {
+  const c = testConfig();
+  assert.equal(c.bodyIdleTimeoutMs, 30_000);
+  assert.equal(c.dataDir, './data');
+  assert.equal(testConfig({ BODY_IDLE_TIMEOUT_MS: '5000', DATA_DIR: '/var/lib/gw' }).bodyIdleTimeoutMs, 5_000);
+  assert.equal(testConfig({ DATA_DIR: '/var/lib/gw' }).dataDir, '/var/lib/gw');
+  for (const v of ['99', '600001', 'x']) assert.throws(() => testConfig({ BODY_IDLE_TIMEOUT_MS: v }), ConfigError, v);
+});

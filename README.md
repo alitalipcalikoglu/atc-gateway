@@ -2,7 +2,7 @@
 
 The single public entry point in front of the other services. It routes by host and path prefix, verifies end-user access tokens against the auth service's JWKS, injects per-service API keys, applies rate limits, CORS, method allow-lists, body limits and timeouts, and streams requests and responses without buffering.
 
-Runtime dependencies: `fastify`, `jose`. No database. The folder is self-contained: copy it to any host with Node 22 and run.
+Runtime dependencies: `fastify`, `jose`. No database; the only file written at runtime is `DATA_DIR/breakers.json` (circuit breaker states). The folder is self-contained: copy it to any host with Node 22 and run.
 
 ```
 browser ──HTTPS──▶ gateway ──▶ auth   (POST /v1/auth/login …, service key injected)
@@ -48,7 +48,7 @@ npm run typecheck
 
 **Responsibilities:** route matching (`routes.json`); JWT verification; rate-limit policy enforcement (delegated to `atc-ratelimit`); geo header injection (delegated to `atc-geo`); CORS; trace propagation; per-upstream circuit breaker (closed/open/half-open); live `routes.json` reload via `SIGHUP`.
 
-**Non-responsibilities:** gateway ≠ business logic — it forwards requests and headers, it does not implement or validate domain rules, and it owns no state of its own for rate limits or geolocation (both delegated to their owning service). One narrow exception worth naming: it does read the `email`/`email_verified` claims out of a verified JWT by name to set `x-user-email`/`x-user-email-verified` headers, a small, deliberate coupling to auth's token shape rather than a fully opaque claims pass-through. It does not retry or queue failed requests — that's each upstream's own concern.
+**Non-responsibilities:** gateway ≠ business logic — it forwards requests and headers, it does not implement or validate domain rules, and it owns no state of its own for rate limits or geolocation (both delegated to their owning service). One narrow exception worth naming: it does read the `email`/`email_verified` claims out of a verified JWT by name to set `x-user-email`/`x-user-email-verified` headers, a small, deliberate coupling to auth's token shape rather than a fully opaque claims pass-through. It does not queue failed requests; retries are limited to idempotent requests (the built-in single retry, or a route's `retry` policy with its budget).
 
 ## Routes
 
@@ -60,18 +60,22 @@ npm run typecheck
 | `host` | Optional exact host (no port; an IPv6 literal keeps its brackets, `[::1]`). Lets one gateway front several domains. |
 | `pathPrefix` | `/api/media/` matches `/api/media` and `/api/media/...`; `/` matches everything. |
 | `stripPrefix` | Removed from the path before forwarding. Must be `pathPrefix` itself or end at a `/` boundary inside it (`/api/med` is refused for `/api/media/`). |
-| `upstreams` | One or more origins, `https://host:port` (`http://` only with `ALLOW_INSECURE_URLS=true`, the local-install exception). Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. |
+| `upstreams` | One or more origins, `https://host:port` (`http://` only with `ALLOW_INSECURE_URLS=true`, the local-install exception). Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. An entry may also be `{ "url": "https://…", "tls": { "ca", "cert", "key", "servername", "rejectUnauthorized" } }` for an upstream with its own CA or a client certificate (mutual TLS): `ca`/`cert`/`key` are PEM file paths read at startup and again on every `SIGHUP`; `cert` and `key` go together; `rejectUnauthorized: false` is refused unless `ALLOW_INSECURE_URLS=true`. See [examples/upstream-tls.md](examples/upstream-tls.md). |
 | `methods` | Allow-list; anything else gets `405`. |
 | `auth` | `none` (default) or `user`: a valid access token from the auth service is required. |
 | `injectApiKey` | Name of an environment variable whose value is sent upstream as `Authorization: Bearer …`. The client's `Authorization` header is dropped. |
 | `cors` | Allowed browser origins (or `*`). Preflights are answered by the gateway. Omit for non-browser routes. |
-| `rateLimit`, `bodyLimit`, `timeoutMs` | Per-route overrides of the defaults in `.env`. `timeoutMs` bounds both the wait for response headers and any pause inside the response body; a stalled body is cut and the client sees a truncated response. |
+| `rateLimit`, `bodyLimit`, `timeoutMs` | Per-route overrides of the defaults in `.env`. `timeoutMs` bounds the wait for response headers; pauses inside a body are bounded by `BODY_IDLE_TIMEOUT_MS`. |
 | `failFast` | `true`: when every upstream of the route is open (cooling down) and no probe is due, answer `503 NO_UPSTREAM` with `Retry-After` at once instead of trying a known-dead host and waiting out its timeout. Default `false` (one request always rides along, so a route with one upstream recovers without waiting for the cooldown). |
 | `healthPath` | Polled by `/ready` and the active health checks; default `/health`. |
 | `policy` | `{ "name", "subject": "ip" \| "user" \| "key", "cost", "failOpen" }`: check the ratelimit service's policy per client IP, authenticated user or hashed bearer token before forwarding (`RATELIMIT_URL` / `RATELIMIT_API_KEY`). `failOpen` is **required** whenever `policy` is set — no default; decide explicitly per route whether traffic goes through (`true`) or gets `503` (`false`) when the ratelimit service is unavailable. A public route with `subject: "ip"` and `failOpen: true` logs a startup warning (not a startup failure) — it means abuse protection disappears while ratelimit is down. |
 | `geo` | `true` adds `X-Geo-Country`, `X-Geo-Timezone`, `X-Geo-Continent` from the geo service (`GEO_URL` / `GEO_API_KEY`), cached per address; client-sent `X-Geo-*` headers are always dropped. |
+| `headers` | Rewrite rules: `{ "request": { "set": {…}, "remove": […], "append": {…} }, "response": { "set": {…}, "remove": […] } }`. Values may use `${remoteAddr}`, `${requestId}`, `${host}` and `${jwt.sub}` (the last only on `auth: "user"` routes). Applied after the gateway's own header hygiene: remove, then set, then append. Framing headers (`content-length`, `host`, hop-by-hop) and, on the request side, gateway-owned ones (`x-forwarded-*`, `x-real-ip`, `x-client-ip`, `x-request-id`, `traceparent`, `via`, `x-user-*`, `x-geo-*`, and `authorization` on routes with `injectApiKey` or `auth: "user"`) are refused at load time. Response rules apply to upstream responses, not to the gateway's own error answers. See [examples/header-rewrite.md](examples/header-rewrite.md). |
+| `retry` | `{ "attempts": 1..3, "on": [502, 503, 504, "connect"], "budgetPercent": 1..100 }` (defaults: all four triggers, 20 %). Replaces the built-in single retry for idempotent requests only: `GET`, `HEAD`, `OPTIONS`, or any method with an `Idempotency-Key` header (its body, within `bodyLimit`, is read before the first attempt so it can be replayed). `502`/`503`/`504` are upstream answers (discarded unseen when a retry follows), `504` also covers the gateway's own first-byte timeout, `connect` a refused or broken connection. Budget: per route and minute, retries ≤ ⌈requests × `budgetPercent` / 100⌉. Metrics `gateway_retries_total{route,reason}` and `gateway_retry_budget_exhausted_total{route}`. See [examples/retry-budget.md](examples/retry-budget.md). |
+| `websocket` | `true` forwards WebSocket handshakes (`Upgrade: websocket`, `GET`) to the upstream and then pipes both sockets until either end closes. The handshake passes the same checks as a request: path, method, rate limit, `auth: "user"` (bearer header), `policy`, `maxConcurrent`; on a route with `cors`, a handshake whose `Origin` is not listed gets `403 ORIGIN_NOT_ALLOWED`. Metric `gateway_ws_connections{route}` (open tunnels). See [examples/websockets.md](examples/websockets.md). |
+| `maxConcurrent` | Most exchanges in flight on the route (open WebSockets included); above it `503 ROUTE_BUSY` with `Retry-After: 1`. Gauge `gateway_route_inflight{route}`. See [examples/route-concurrency.md](examples/route-concurrency.md). |
 
-`jwt` (required when any route uses `auth: "user"`): `jwksUrl`, `issuer`, `audience` matching the auth service's configuration. Tokens are verified with 30 s of clock tolerance on `exp`/`nbf`. Unknown route fields are refused at startup (a typo never silently disables a limit).
+`jwt` (required when any route uses `auth: "user"`): `jwksUrl`, `issuer`, `audience` matching the auth service's configuration. Tokens are verified with 30 s of clock tolerance on `exp`/`nbf`. Unknown keys are refused at startup at every level of the file (root, `jwt`, routes, `policy`, `retry`, `headers`, upstream objects, `tls`): a typo never silently disables a limit.
 
 ### What happens to a request
 
@@ -82,11 +86,12 @@ npm run typecheck
 5. `auth: "user"`: verify `Authorization: Bearer <jwt>` (ES256, issuer, audience, expiry) against the cached JWKS. On success the upstream receives `X-User-Id`, `X-User-Session`, `X-User-Email`, `X-User-Email-Verified`. Failure → `401` with `WWW-Authenticate`; JWKS unreachable → `503`.
 6. `policy`: ask the ratelimit service (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`; `429 RATE_LIMITED` or `BLOCKED`; `503 RATE_LIMIT_UNAVAILABLE` when the service is down and `failOpen` is false). Runs strictly after `auth`, never before — a request that fails JWT verification never reaches the policy check.
 7. `geo`: look up the client address in the geo service and set the `X-Geo-*` headers.
-8. Body limit: declared `Content-Length` checked up front, streamed bytes counted during upload → `413`.
-9. Forward: hop-by-hop headers removed (including anything listed in `Connection`), client-supplied `X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `X-User-*`, `X-Geo-*`, `Via` dropped and replaced with the gateway's own values, `Host` set to the upstream. `X-Request-Id` and `traceparent` are attached: a client-supplied value for either is honoured only when `TRUST_PROXY=true` (and, for `traceparent`, well-formed); otherwise a fresh one is generated. Both are echoed back on the response. Response is streamed back with `Server`/`X-Powered-By` removed and `Via` appended.
-10. Connection failures, timeouts and upstream `5xx` responses all count against that upstream's circuit breaker (a client `4xx` never does) and retry once on another upstream for `GET`, `HEAD` and `OPTIONS` (never after the request body started). Otherwise `502 UPSTREAM_UNREACHABLE`. No response headers within the timeout → `504 UPSTREAM_TIMEOUT`. See "Circuit breaker" below.
+8. Concurrency cap (`maxConcurrent`) → `503 ROUTE_BUSY`.
+9. Body limit: declared `Content-Length` checked up front, streamed bytes counted during upload → `413`. A request body that sends nothing for `BODY_IDLE_TIMEOUT_MS` → `408 REQUEST_BODY_TIMEOUT`.
+10. Forward: hop-by-hop headers removed (including anything listed in `Connection`), client-supplied `X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `X-User-*`, `X-Geo-*`, `Via` dropped and replaced with the gateway's own values, `Host` set to the upstream. `X-Request-Id` and `traceparent` are attached: a client-supplied value for either is honoured only when `TRUST_PROXY=true` (and, for `traceparent`, well-formed); otherwise a fresh one is generated. Both are echoed back on the response. Response is streamed back with `Server`/`X-Powered-By` removed and `Via` appended. Route `headers` rules are applied last on both sides. A response body that sends nothing for `BODY_IDLE_TIMEOUT_MS` is cut (`UPSTREAM_IDLE`, logged as `504` with `aborted: "idle"`; the client sees a truncated body because the status line was already sent).
+11. Connection failures, timeouts and upstream `5xx` responses all count against that upstream's circuit breaker (a client `4xx` never does) and retry once on another upstream for `GET`, `HEAD` and `OPTIONS` (never after the request body started), unless the route has a `retry` policy, which then decides. Otherwise `502 UPSTREAM_UNREACHABLE`. No response headers within the timeout → `504 UPSTREAM_TIMEOUT`. See "Circuit breaker" below.
 
-Errors the gateway answers itself are `{ "error": { "code", "message" } }`: `INVALID_PATH` (400); `UNAUTHORIZED` (no token or bad metrics token), `EXPIRED`, `INVALID` (401); `NOT_FOUND` (404); `METHOD_NOT_ALLOWED` (405); `TOO_LARGE` (413); `RATE_LIMITED`, `BLOCKED` (429); `UPSTREAM_UNREACHABLE`, `UPSTREAM_ERROR` (502); `AUTH_UNAVAILABLE`, `RATE_LIMIT_UNAVAILABLE`, `NO_UPSTREAM` (503); `UPSTREAM_TIMEOUT` (504). Everything else comes from the upstream unchanged. Full contract of the gateway's own endpoints: [openapi.yaml](openapi.yaml).
+Errors the gateway answers itself are `{ "error": { "code", "message" } }`: `INVALID_PATH`, `BODY_ERROR`, `WEBSOCKET_NOT_ENABLED` (400); `UNAUTHORIZED` (no token or bad metrics token), `EXPIRED`, `INVALID` (401); `ORIGIN_NOT_ALLOWED` (403, WebSocket handshake); `NOT_FOUND` (404); `METHOD_NOT_ALLOWED` (405); `REQUEST_BODY_TIMEOUT` (408); `TOO_LARGE` (413); `RATE_LIMITED`, `BLOCKED` (429); `UPSTREAM_UNREACHABLE`, `UPSTREAM_ERROR` (502); `AUTH_UNAVAILABLE`, `RATE_LIMIT_UNAVAILABLE`, `NO_UPSTREAM`, `ROUTE_BUSY`, `SHUTTING_DOWN` (503, the last on WebSocket handshakes during shutdown); `UPSTREAM_TIMEOUT` (504). `UPSTREAM_IDLE` (504) and `CLIENT_ABORTED` (499) appear in the access log only: by then the client already has a status line, or is gone. Everything else comes from the upstream unchanged. Full contract of the gateway's own endpoints: [openapi.yaml](openapi.yaml).
 
 Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Server: <SERVER_NAME>` and, with TLS, `Strict-Transport-Security`. Upstream-set values win.
 
@@ -94,11 +99,13 @@ Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: stri
 
 Each upstream (not each route) has its own breaker: **closed** (serving, counting consecutive failures), **open** (skipped for `UPSTREAM_COOLDOWN_MS`), **half-open** (cooldown elapsed, exactly one probe request let through — every other concurrent request keeps treating it as unavailable until that probe settles). `UPSTREAM_BREAKER_THRESHOLD` (default `1`) is how many consecutive failures open it; a probe success closes it and resets the count, a probe failure re-opens it and restarts the cooldown. Active health checks (`UPSTREAM_HEALTH_INTERVAL_MS`, default 5 s, `0` off) poll every upstream's route `healthPath`: a failure opens its breaker before a client request reaches it, a pass closes it so a recovered upstream rejoins without waiting for traffic. If every upstream on a route is open, the gateway still sends the request somewhere deterministic rather than manufacture a `503` — never a deadlock — without ever sending a second concurrent probe to the same upstream. Structured log line (`route`, `upstream`, `from`, `to`) on every transition, never per request.
 
+**Persistence:** every transition schedules a write of all breaker states to `DATA_DIR/breakers.json` (debounced to one write per second, temp file + rename, also flushed at shutdown). At startup the saved states are restored by route id and upstream origin with their `openedAt`: a breaker still inside its cooldown stays open for the rest of it, one whose cooldown ran out (or that was half-open, its probe lost with the old process) is due for a probe, so the next request is the half-open probe. A missing or unreadable file means every breaker starts closed; a write error is logged once and never stops the gateway. See [examples/breaker-persistence.md](examples/breaker-persistence.md).
+
 **Attempt ownership (Stage 9.1):** only two kinds of attempt may ever decide the breaker's state — an ordinary closed-state request, or the one designated half-open probe (fenced by a per-episode generation, so even a very late/stale probe result can't resolve an episode the breaker has already moved past). Every "try anyway" fallback attempt (a ride-along sent alongside — or instead of — a pending probe, or a forced attempt on a still-cooling-down upstream) is deliberately non-authoritative: it still runs as a real request and shows up in ordinary latency/error telemetry, but its own success or failure can never flip the breaker or interfere with whichever attempt actually owns the decision.
 
 ### Live routes reload (`SIGHUP`)
 
-`kill -HUP <pid>` (or `pm2 reload atc-gateway` style signal) re-reads, re-validates and atomically swaps in `routes.json` — a bad file (unreadable, invalid, or a route that newly needs an integration you haven't configured) is logged and changes nothing; the previous configuration keeps serving. A request already in flight always finishes against the route/pool it started with; only requests that arrive after a *successful* swap see the new configuration. Circuit breaker state is not migrated across a reload — every reload's pools start `closed` (see [docs/READINESS.md](docs/READINESS.md)). `GET /v1/info`'s `routesRevision` (file mtime + a content hash, never a secret) changes only on a successful reload — poll it to confirm a reload actually landed.
+`kill -HUP <pid>` (or `pm2 reload atc-gateway` style signal) re-reads, re-validates and atomically swaps in `routes.json` — a bad file (unreadable, invalid, or a route that newly needs an integration you haven't configured) is logged and changes nothing; the previous configuration keeps serving. A request already in flight always finishes against the route/pool it started with; only requests that arrive after a *successful* swap see the new configuration. Circuit breaker states carry over a reload by route id and upstream origin (the same rule as a restart); a new upstream or route starts `closed`. PEM files named in an upstream `tls` block are read again, so a rotated client certificate or CA takes effect with the reload (see [docs/READINESS.md](docs/READINESS.md)). `GET /v1/info`'s `routesRevision` (file mtime + a content hash, never a secret) changes only on a successful reload — poll it to confirm a reload actually landed.
 
 ### Gateway's own endpoints
 
@@ -107,7 +114,7 @@ Each upstream (not each route) has its own breaker: **closed** (serving, countin
 | `GET /health` | Process is up. |
 | `GET /ready` | Every route has at least one upstream answering its `healthPath` (cached 15 s). Returns per-route `healthy/total`. |
 | `GET /v1/info` | Identity, capabilities, `routesRevision`. |
-| `GET /metrics` | Prometheus text: requests by route and status class, latency histogram, bytes, upstream errors, rejections, upstream latency histogram (per route), circuit breaker state/failures/transitions (per route+upstream). Needs `Authorization: Bearer $METRICS_TOKEN`; disabled when unset. |
+| `GET /metrics` | Prometheus text: requests by route and status class, latency histogram, bytes, upstream errors, rejections, upstream latency histogram (per route), circuit breaker state/failures/transitions (per route+upstream), retries and retry-budget refusals, in-flight exchanges and open WebSockets per route. Needs `Authorization: Bearer $METRICS_TOKEN`; disabled when unset. |
 
 These paths are reserved and never forwarded.
 
@@ -116,7 +123,7 @@ These paths are reserved and never forwarded.
 - Give the gateway its own key in each service (`AUTH_API_KEYS=gateway:…`, `MEDIA_API_KEYS=gateway:…`) and reference them from `routes.json` via `injectApiKey`. Rotating a key is a `.env` change and a restart.
 - The auth service reads the end user's address from `X-Client-IP`, which the gateway always sets from the real client (spoof-proof). Set `TRUST_PROXY=true` only when a CDN or load balancer in front of the gateway sets `X-Forwarded-For`; the gateway then forwards the whole inbound chain (client first, then every hop) and appends the address it saw, otherwise the header is rebuilt from the socket address alone. A client that disconnects mid-response is logged with status `499` and `aborted: "client"`; a response body cut by the gateway carries `aborted: "idle"` (upstream stalled) or `"upstream"` (upstream closed early).
 - Point the auth service's `JWT_ISSUER` at the gateway's public URL and expose `/.well-known/jwks.json` through a route (see the example), so any consumer can verify tokens.
-- WebSockets and HTTP/2 to upstreams are not proxied; upstream connections are HTTP/1.1 keep-alive.
+- WebSockets are proxied on routes with `websocket: true`; HTTP/2 to upstreams is not. Upstream connections are HTTP/1.1 keep-alive (a WebSocket tunnel uses its own connection). While some route has `websocket: true`, every `Upgrade` request is handled by the WebSocket path, so an `Upgrade: h2c` request to another route gets `400 WEBSOCKET_NOT_ENABLED` instead of a plain answer; a deployment with no WebSocket route treats `Upgrade` headers as before.
 
 ## Audit trail
 
@@ -130,12 +137,19 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 See [.env.example](.env.example). Nothing is required except the environment variables named by `injectApiKey` entries in your routes. `METRICS_TOKEN` enables `/metrics`.
 
-Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `UPSTREAM_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 = 40 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 45 000 ms and must stay above it when you raise either variable. See [docs/READINESS.md](docs/READINESS.md).
+| Variable | Default | Meaning |
+|---|---|---|
+| `BODY_IDLE_TIMEOUT_MS` | `30000` | Longest silence inside a request body (then `408 REQUEST_BODY_TIMEOUT`) or a response body (then the body is cut, `UPSTREAM_IDLE`). 100..600000. See [examples/body-idle-timeout.md](examples/body-idle-timeout.md). |
+| `DATA_DIR` | `./data` | Where `breakers.json` is kept; created when missing. In Docker `/data` (a volume). |
+
+Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `UPSTREAM_TIMEOUT_MS` + `BODY_IDLE_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 = 70 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 75 000 ms and must stay above it when you raise any of them. Route-level `timeoutMs` values above `UPSTREAM_TIMEOUT_MS` and `retry` attempts multiply the longest exchange and are not part of the derivation: raise `kill_timeout` by hand for such routes. See [docs/READINESS.md](docs/READINESS.md).
 
 ## Upgrading
 
 For the general upgrade procedure (pull, `npm ci`, backup, restart, confirm readiness), see
 `atc-stack/docs/UPGRADE.md`. This section covers gateway-specific concerns only.
+
+**1.39**: unknown keys anywhere in `routes.json` (not only in route objects) now fail startup, so check the file with a reload before upgrading. A response body's idle limit is now `BODY_IDLE_TIMEOUT_MS` (default 30 s) instead of the route `timeoutMs`. Breaker states persist in `DATA_DIR/breakers.json` and survive restarts and reloads. PM2 `kill_timeout` is 75 000 ms (was 45 000) and the Docker stop budget 75 s.
 
 **1.34**: every outbound URL must be `https://`: the `upstreams` and `jwt.jwksUrl` of `routes.json` and the `RATELIMIT_URL`, `GEO_URL` and `AUDIT_URL` variables. An `http://` value fails startup validation unless `ALLOW_INSECURE_URLS=true` is set, which is what a local install (`atc-stack`) does; a production gateway in front of services on other hosts terminates TLS at those services or at a proxy in front of them.
 
@@ -165,8 +179,12 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Application` | `src/application.js` | Wiring, startup, graceful shutdown |
 | `Config` | `src/config.js` | Validated environment |
 | `RouteTable` | `src/route-table.js` | routes.json validation, secret resolution, matching, rewriting |
-| `UpstreamPool`, `Upstream` | `src/upstream-pool.js` | Round-robin, keep-alive agents, circuit breaker |
-| `Proxy` | `src/proxy.js` | Header hygiene, streaming, limits, timeout, retry |
+| `UpstreamPool`, `Upstream` | `src/upstream-pool.js` | Round-robin, keep-alive agents (with per-upstream TLS options), circuit breaker, health probe |
+| `BreakerStore` | `src/breaker-store.js` | Debounced, atomic `breakers.json`; restore on start and reload |
+| `Proxy` | `src/proxy.js` | Header hygiene, streaming, limits, first-byte and body idle timeouts, retries |
+| `RetryBudget` | `src/retry-budget.js` | Per-route, per-minute share of requests that may be retries |
+| `HeaderRewriter` | `src/header-rewriter.js` | `headers` rule validation and application, placeholders |
+| `WebSocketProxy` | `src/websocket-proxy.js` | Upgrade forwarding, socket piping, tunnel tracking |
 | `JwtVerifier` | `src/jwt-verifier.js` | JWKS-backed access token verification |
 | `RateLimiter` | `src/rate-limiter.js` | Fixed-window per-client counters |
 | `AuditClient`, `DenialAudit` | `src/audit-client.js`, `src/denial-audit.js` | Buffered audit forwarding; sampled audit events for refusals and route reloads |
@@ -175,15 +193,15 @@ Class-based; dependencies are injected through constructors, `src/application.js
 
 ## Out of scope by design
 
-- WebSocket and gRPC proxying.
+- gRPC proxying and WebSocket frame inspection (tunnels are byte pipes after the guarded handshake).
 - Response caching and compression: keep them at the CDN or in the upstream.
 - Shared (cross-instance) rate limiting: needs a shared store; add when running more than one gateway instance for the same clients.
 
 ## Scaling model
 
-Stateless and horizontally scalable: any number of instances behind a load balancer works, nothing
-is written to disk. The local per-IP rate limiter, the passive upstream-cooldown state and the geo
-lookup cache are per-instance, not shared — a route's local `rateLimit` is therefore not a hard
+Stateless and horizontally scalable: any number of instances behind a load balancer works; the only
+file written is each instance's own `DATA_DIR/breakers.json`. The local per-IP rate limiter, the passive upstream-cooldown state, the retry budget, the
+`maxConcurrent` count and the geo lookup cache are per-instance, not shared — a route's local `rateLimit` is therefore not a hard
 ceiling across instances. The central `policy` check (via ratelimit) is shared correctly by design.
 
 ## Observability

@@ -5,12 +5,15 @@ import { JwtError } from '../jwt-verifier.js';
 import { RateLimitUnavailable } from '../rate-limit-client.js';
 import { Metrics } from '../metrics.js';
 import { TraceContext } from '../trace-context.js';
+import { BreakerStore } from '../breaker-store.js';
 import { Proxy, ProxyError } from '../proxy.js';
 import { RateLimiter } from '../rate-limiter.js';
+import { RetryBudget } from '../retry-budget.js';
+import { RouteTable } from '../route-table.js';
 import { UpstreamPool } from '../upstream-pool.js';
+import { WebSocketProxy } from '../websocket-proxy.js';
 
 /** @typedef {import('../config.js').Config} Config */
-/** @typedef {import('../route-table.js').RouteTable} RouteTable */
 /** @typedef {import('../types.js').Route} Route */
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
 /** @typedef {import('fastify').FastifyRequest} FastifyRequest */
@@ -43,8 +46,9 @@ export class GatewayApi {
    * @param {string|null} [deps.routesRevision]  Stage 9: file mtime + content hash, see `/v1/info`.
    * @param {import('../denial-audit.js').DenialAudit|null} [deps.denials]  Audit trail of refusals; null = none.
    * @param {import('../audit-client.js').AuditClient|null} [deps.audit]  Only for its metrics here.
+   * @param {BreakerStore|null} [deps.breakerStore]  Persists breaker states; null = in memory only.
    */
-  constructor({ config, routes, jwt, logger, policies = null, geo = null, routesRevision = null, denials = null, audit = null }) {
+  constructor({ config, routes, jwt, logger, policies = null, geo = null, routesRevision = null, denials = null, audit = null, breakerStore = null }) {
     this.denials = denials;
     this.audit = audit;
     this.policies = policies;
@@ -54,11 +58,24 @@ export class GatewayApi {
     this.jwt = jwt;
     this.logger = logger;
     this.routesRevision = routesRevision;
-    this.proxy = new Proxy({ serverName: config.serverName, defaultTimeoutMs: config.upstreamTimeoutMs, defaultBodyLimit: config.bodyLimit });
+    this.budget = new RetryBudget();
+    this.proxy = new Proxy({ serverName: config.serverName, defaultTimeoutMs: config.upstreamTimeoutMs, defaultBodyLimit: config.bodyLimit, bodyIdleTimeoutMs: config.bodyIdleTimeoutMs, budget: this.budget });
     this.limiter = new RateLimiter();
     this.metrics = new Metrics();
+    this.ws = new WebSocketProxy(this.proxy, this.metrics);
+    /** Exchanges (and open WebSockets) in flight per route id, for `maxConcurrent` and the inflight gauge. @type {Map<string, number>} */
+    this.inflight = new Map();
     /** @type {Map<string, UpstreamPool>} */
     this.pools = GatewayApi.#buildPools(routes, config);
+    this.breakerStore = breakerStore;
+    if (breakerStore) {
+      // Restore what the previous process saved: an open breaker keeps the rest of its cooldown.
+      this.restoredBreakers = BreakerStore.restore(this.pools, breakerStore.load());
+      breakerStore.source = () => this.pools;
+    }
+    /** @type {FastifyInstance|null} */
+    this.app = null;
+    this.closing = false;
     this.readyCache = { at: 0, ok: false, detail: /** @type {Record<string, string>} */ ({}) };
     /** @type {ReturnType<typeof setInterval>|null} */
     this.healthTimer = null;
@@ -70,7 +87,7 @@ export class GatewayApi {
    * @returns {Map<string, UpstreamPool>}
    */
   static #buildPools(routes, config) {
-    return new Map(routes.routes.map((r) => [r.id, new UpstreamPool(r.upstreams, { connectTimeoutMs: config.upstreamConnectTimeoutMs, cooldownMs: config.upstreamCooldownMs, breakerThreshold: config.upstreamBreakerThreshold })]));
+    return new Map(routes.routes.map((r) => [r.id, new UpstreamPool(r.upstreams, { connectTimeoutMs: config.upstreamConnectTimeoutMs, cooldownMs: config.upstreamCooldownMs, breakerThreshold: config.upstreamBreakerThreshold, tls: r.tls })]));
   }
 
   /**
@@ -88,9 +105,17 @@ export class GatewayApi {
    */
   applyReload(routes, revision) {
     const pools = GatewayApi.#buildPools(routes, this.config);
+    // Breaker states carry over by route id + upstream origin (the same keys breakers.json uses), so
+    // a reload does not hand a failing upstream fresh traffic; new upstreams start closed.
+    BreakerStore.restore(pools, BreakerStore.capture(this.pools));
     this.routes = routes;
     this.pools = pools;
     this.routesRevision = revision;
+    const ids = new Set(routes.routes.map((r) => r.id));
+    this.budget.retain(ids);
+    for (const id of this.inflight.keys()) if (!ids.has(id) && !this.inflight.get(id)) this.inflight.delete(id);
+    this.#syncUpgradeListener();
+    this.breakerStore?.changed();
   }
 
   /**
@@ -133,7 +158,15 @@ export class GatewayApi {
     });
     app.setErrorHandler(this.#errorHandler);
     app.addHook('onSend', async (_request, reply) => this.#securityHeaders(reply));
+    // Upgraded sockets are not HTTP connections any more, so server.close() would wait on them forever:
+    // stop accepting handshakes and close every open WebSocket before Fastify closes the server.
+    app.addHook('preClose', async () => {
+      this.closing = true;
+      this.ws.closeAll();
+    });
     this.#warnFailOpenIp(app.log);
+    this.app = app;
+    this.#syncUpgradeListener();
 
     app.get('/health', async () => ({ status: 'ok' }));
     app.get('/openapi.yaml', { logLevel: 'warn' }, async (_request, reply) => {
@@ -148,7 +181,7 @@ export class GatewayApi {
       service: 'atc-gateway',
       version: GATEWAY_VERSION,
       apiVersion: 'v1',
-      capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit'],
+      capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence'],
       schemaVersion: null,
       serviceCore: null,
       routesRevision: this.routesRevision,
@@ -161,7 +194,7 @@ export class GatewayApi {
         return reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'invalid metrics token' } });
       }
       reply.type('text/plain; version=0.0.4; charset=utf-8');
-      return this.metrics.render(this.pools) + (this.audit ? `${this.audit.metricLines().join('\n')}\n` : '');
+      return this.metrics.render(this.pools, this.inflight) + (this.audit ? `${this.audit.metricLines().join('\n')}\n` : '');
     });
     app.all('/*', this.#handle);
     app.all('/', this.#handle);
@@ -226,11 +259,11 @@ export class GatewayApi {
     const started = process.hrtime.bigint();
     const path = request.url.split('?')[0];
     const log = request.log;
-    const finish = (/** @type {string} */ routeId, /** @type {number} */ status, /** @type {{ upstream?: string, bytesIn?: number, bytesOut?: number, upstreamMs?: number, aborted?: string }} */ extra = {}) => {
+    const finish = (/** @type {string} */ routeId, /** @type {number} */ status, /** @type {{ upstream?: string, bytesIn?: number, bytesOut?: number, upstreamMs?: number, aborted?: string, retries?: number }} */ extra = {}) => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       this.metrics.observe(routeId, status, durationMs, extra);
       if (extra.upstreamMs !== undefined) this.metrics.observeUpstreamLatency(routeId, extra.upstreamMs);
-      log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
+      log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, retries: extra.retries || undefined, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
     };
 
     // Defense in depth for routes that inject a server key: never forward a path an upstream
@@ -248,7 +281,7 @@ export class GatewayApi {
 
     // CORS preflight is answered here; other requests get the headers on the way out.
     const origin = request.headers.origin;
-    const corsOk = route.cors !== null && typeof origin === 'string' && (route.cors.includes('*') || route.cors.includes(origin.toLowerCase()));
+    const corsOk = GatewayApi.#corsAllows(route, origin);
     if (corsOk) {
       reply.header('access-control-allow-origin', route.cors?.includes('*') ? '*' : /** @type {string} */ (origin));
       if (!route.cors?.includes('*')) reply.header('vary', 'Origin');
@@ -270,15 +303,106 @@ export class GatewayApi {
       return reply.code(405).send({ error: { code: 'METHOD_NOT_ALLOWED', message: `${request.method} is not allowed on this route` } });
     }
 
+    const admitted = await this.#admit(request, route, log);
+    reply.headers(admitted.headers);
+    if (!admitted.ok) {
+      finish(route.id, admitted.status);
+      return reply.code(admitted.status).send({ error: { code: admitted.code, message: admitted.message } });
+    }
+    const extra = admitted.extra;
+
+    if (!this.#enter(route)) {
+      this.metrics.gateway.routeBusy += 1;
+      reply.header('retry-after', '1');
+      finish(route.id, 503);
+      return reply.code(503).send({ error: { code: 'ROUTE_BUSY', message: 'this route is at its concurrency limit, retry shortly' } });
+    }
+    const pool = /** @type {UpstreamPool} */ (this.pools.get(route.id));
+    reply.header('x-request-id', request.id);
+    reply.header('traceparent', request.trace.toString());
+    try {
+      const r = await this.proxy.forward(request, reply, route, pool, extra, {
+        onUpstreamError: (u, err) => {
+          this.metrics.upstreamError(route.id);
+          log.warn({ route: route.id, upstream: u.origin, err: err.message, reqId: request.id }, 'upstream attempt failed');
+        },
+        onBreakerTransition: (u, from, to) => this.#breakerTransition(route.id, u.origin, from, to, log),
+        onRetry: (reason) => this.metrics.retry(route.id, reason),
+        onRetryBudgetExhausted: () => this.metrics.retryBudgetExhausted(route.id),
+      });
+      // A client that went away mid-body is logged as 499 (the status the upstream sent never reached it whole).
+      finish(route.id, r.aborted === 'client' ? 499 : r.status, { upstream: r.upstream.origin, bytesIn: r.bytesIn, bytesOut: r.bytesOut, upstreamMs: r.upstreamMs, aborted: r.aborted, retries: r.retries });
+      return reply;
+    } catch (err) {
+      const status = err instanceof ProxyError ? err.statusCode : 502;
+      if (status === 413) this.denials?.denied('too_large', request, route, 413);
+      finish(route.id, status);
+      throw err;
+    } finally {
+      this.#leave(route);
+    }
+  };
+
+  /**
+   * @param {Route} route
+   * @param {string|string[]|undefined} origin
+   */
+  static #corsAllows(route, origin) {
+    return route.cors !== null && typeof origin === 'string' && (route.cors.includes('*') || route.cors.includes(origin.toLowerCase()));
+  }
+
+  /**
+   * Takes a concurrency slot on the route; false when `maxConcurrent` slots are already taken.
+   * Counted per route id, so a reload that keeps the id keeps the count of exchanges in flight.
+   * @param {Route} route
+   */
+  #enter(route) {
+    const n = this.inflight.get(route.id) ?? 0;
+    if (route.maxConcurrent !== null && n >= route.maxConcurrent) return false;
+    this.inflight.set(route.id, n + 1);
+    return true;
+  }
+
+  /** @param {Route} route */
+  #leave(route) {
+    this.inflight.set(route.id, Math.max(0, (this.inflight.get(route.id) ?? 1) - 1));
+  }
+
+  /**
+   * @param {string} routeId
+   * @param {string} origin
+   * @param {string} from
+   * @param {string} to
+   * @param {import('../types.js').Logger} log
+   * @param {string} [cause]
+   */
+  #breakerTransition(routeId, origin, from, to, log, cause) {
+    this.metrics.breakerTransition(routeId, origin, from, to);
+    this.breakerStore?.changed();
+    log.warn({ route: routeId, upstream: origin, from, to, ...(cause ? { cause } : {}) }, 'breaker transition');
+  }
+
+  /**
+   * The guards every forwarded exchange passes, plain HTTP and WebSocket handshakes alike: local
+   * rate limit, end-user JWT, central policy, geo headers. Returns the gateway-asserted headers for
+   * the upstream, or the refusal; `headers` go on the client response either way.
+   * @param {import('../types.js').EdgeRequest} request
+   * @param {Route} route
+   * @param {import('../types.js').Logger} log
+   * @returns {Promise<{ ok: true, extra: Record<string, string>, headers: Record<string, string> } | { ok: false, status: number, code: string, message: string, headers: Record<string, string> }>}
+   */
+  async #admit(request, route, log) {
+    /** @type {Record<string, string>} */
+    const headers = {};
+    const deny = (/** @type {number} */ status, /** @type {string} */ code, /** @type {string} */ message) => /** @type {const} */ ({ ok: false, status, code, message, headers });
     const limit = this.limiter.hit(`${route.id}:${request.ip}`, route.rateLimit ?? this.config.rateLimitMax);
-    reply.header('x-ratelimit-limit', String(route.rateLimit ?? this.config.rateLimitMax));
-    reply.header('x-ratelimit-remaining', String(limit.remaining));
+    headers['x-ratelimit-limit'] = String(route.rateLimit ?? this.config.rateLimitMax);
+    headers['x-ratelimit-remaining'] = String(limit.remaining);
     if (!limit.allowed) {
       this.metrics.gateway.rateLimited += 1;
-      reply.header('retry-after', String(limit.retryAfterSec));
+      headers['retry-after'] = String(limit.retryAfterSec);
       this.denials?.denied('rate_limited', request, route, 429);
-      finish(route.id, 429);
-      return reply.code(429).send({ error: { code: 'RATE_LIMITED', message: 'too many requests' } });
+      return deny(429, 'RATE_LIMITED', 'too many requests');
     }
 
     /** @type {Record<string, string>} */
@@ -297,14 +421,12 @@ export class GatewayApi {
         const e = err instanceof JwtError ? err : new JwtError('INVALID', 'token invalid');
         if (e.code === 'JWKS_UNAVAILABLE') {
           log.error({ err, reqId: request.id }, 'JWKS unavailable');
-          finish(route.id, 503);
-          return reply.code(503).send({ error: { code: 'AUTH_UNAVAILABLE', message: 'authentication temporarily unavailable' } });
+          return deny(503, 'AUTH_UNAVAILABLE', 'authentication temporarily unavailable');
         }
         this.metrics.gateway.unauthorized += 1;
-        reply.header('www-authenticate', `Bearer error="${e.code === 'MISSING' ? 'invalid_request' : 'invalid_token'}"`);
+        headers['www-authenticate'] = `Bearer error="${e.code === 'MISSING' ? 'invalid_request' : 'invalid_token'}"`;
         this.denials?.denied('unauthorized', request, route, 401);
-        finish(route.id, 401);
-        return reply.code(401).send({ error: { code: e.code === 'MISSING' ? 'UNAUTHORIZED' : e.code, message: e.message } });
+        return deny(401, e.code === 'MISSING' ? 'UNAUTHORIZED' : e.code, e.message);
       }
     }
 
@@ -312,15 +434,14 @@ export class GatewayApi {
       const subject = GatewayApi.#subject(route.policy.subject, request, extra['x-user-id']);
       try {
         const d = await this.policies.check({ policy: route.policy.name, subject, cost: route.policy.cost }, { 'x-request-id': request.id, traceparent: request.trace.toString() });
-        reply.header('ratelimit-limit', String(d.limit));
-        reply.header('ratelimit-remaining', String(d.remaining));
-        reply.header('ratelimit-reset', String(Math.max(0, Math.ceil((Date.parse(d.resetAt) - Date.now()) / 1000))));
+        headers['ratelimit-limit'] = String(d.limit);
+        headers['ratelimit-remaining'] = String(d.remaining);
+        headers['ratelimit-reset'] = String(Math.max(0, Math.ceil((Date.parse(d.resetAt) - Date.now()) / 1000)));
         if (!d.allowed) {
           this.metrics.gateway.policyDenied += 1;
-          if (d.retryAfter !== null) reply.header('retry-after', String(d.retryAfter));
+          if (d.retryAfter !== null) headers['retry-after'] = String(d.retryAfter);
           this.denials?.denied(d.blocked ? 'blocked' : 'policy_limited', request, route, 429);
-          finish(route.id, 429);
-          return reply.code(429).send({ error: { code: d.blocked ? 'BLOCKED' : 'RATE_LIMITED', message: d.blocked ? 'this client is blocked' : 'too many requests' } });
+          return deny(429, d.blocked ? 'BLOCKED' : 'RATE_LIMITED', d.blocked ? 'this client is blocked' : 'too many requests');
         }
       } catch (err) {
         this.metrics.dependencies.ratelimit += 1;
@@ -328,9 +449,8 @@ export class GatewayApi {
         log.warn({ route: route.id, policy: route.policy.name, code, err: err instanceof Error ? err.message : String(err), reqId: request.id }, route.policy.failOpen ? 'ratelimit unavailable, failing open' : 'ratelimit unavailable, failing closed');
         if (!route.policy.failOpen) {
           this.metrics.gateway.policyUnavailable += 1;
-          reply.header('retry-after', '5');
-          finish(route.id, 503);
-          return reply.code(503).send({ error: { code: 'RATE_LIMIT_UNAVAILABLE', message: 'rate limiting temporarily unavailable' } });
+          headers['retry-after'] = '5';
+          return deny(503, 'RATE_LIMIT_UNAVAILABLE', 'rate limiting temporarily unavailable');
         }
       }
     }
@@ -341,37 +461,112 @@ export class GatewayApi {
       extra['x-geo-timezone'] = g?.timezone ?? '';
       extra['x-geo-continent'] = g?.continent ?? '';
     }
+    return { ok: true, extra, headers };
+  }
 
-    const pool = /** @type {UpstreamPool} */ (this.pools.get(route.id));
-    reply.header('x-request-id', request.id);
-    reply.header('traceparent', request.trace.toString());
-    try {
-      const r = await this.proxy.forward(request, reply, route, pool, extra, {
-        onUpstreamError: (u, err) => {
-          this.metrics.upstreamError(route.id);
-          log.warn({ route: route.id, upstream: u.origin, err: err.message, reqId: request.id }, 'upstream attempt failed');
-        },
-        onBreakerTransition: (u, from, to) => {
-          this.metrics.breakerTransition(route.id, u.origin, from, to);
-          log.warn({ route: route.id, upstream: u.origin, from, to }, 'breaker transition');
-        },
-      });
-      // A client that went away mid-body is logged as 499 (the status the upstream sent never reached it whole).
-      finish(route.id, r.aborted === 'client' ? 499 : r.status, { upstream: r.upstream.origin, bytesIn: r.bytesIn, bytesOut: r.bytesOut, upstreamMs: r.upstreamMs, aborted: r.aborted });
-      return reply;
-    } catch (err) {
-      const status = err instanceof ProxyError ? err.statusCode : 502;
-      if (status === 413) this.denials?.denied('too_large', request, route, 413);
-      finish(route.id, status);
-      throw err;
+  /**
+   * WebSocket handshake (`Upgrade`) on the raw server: the same path check, route match, CORS origin
+   * check, guards and concurrency cap as a plain request, then {@link WebSocketProxy} connects the
+   * upstream. Refusals are written to the socket as plain HTTP responses.
+   * @param {import('node:http').IncomingMessage} raw
+   * @param {import('node:stream').Duplex} socket
+   * @param {Buffer} head
+   */
+  #upgrade = async (raw, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    const started = process.hrtime.bigint();
+    const request = this.#edgeRequest(raw, socket);
+    const log = this.app?.log ?? this.logger;
+    const path = request.url.split('?')[0];
+    /** @param {string} routeId @param {number} status @param {{ upstream?: string, aborted?: string }} [extra] */
+    const finish = (routeId, status, extra = {}) => {
+      const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+      this.metrics.observe(routeId, status, durationMs);
+      log?.info({ route: routeId, method: request.method, path, status, websocket: true, durationMs: Math.round(durationMs * 10) / 10, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
+    };
+    /** @param {string} routeId @param {number} status @param {string} code @param {string} message @param {Record<string, string>} [headers] */
+    const refuse = (routeId, status, code, message, headers = {}) => {
+      finish(routeId, status);
+      WebSocketProxy.refuse(socket, status, { code, message }, { ...headers, 'x-request-id': request.id, server: this.config.serverName, 'x-content-type-options': 'nosniff' });
+    };
+    if (this.closing) return refuse('-', 503, 'SHUTTING_DOWN', 'the gateway is shutting down');
+    if (GatewayApi.unsafePath(path)) return refuse('-', 400, 'INVALID_PATH', 'path must not contain dot segments or encoded dots, slashes or backslashes');
+    const route = this.routes.match(request.hostname, path);
+    if (!route) {
+      this.metrics.gateway.noRoute += 1;
+      return refuse('-', 404, 'NOT_FOUND', 'no route');
     }
+    if (!route.websocket || request.method !== 'GET' || String(raw.headers.upgrade ?? '').toLowerCase() !== 'websocket') {
+      return refuse(route.id, 400, 'WEBSOCKET_NOT_ENABLED', 'only WebSocket GET handshakes on routes with websocket: true are forwarded');
+    }
+    // A browser always sends Origin on a WebSocket handshake; on a route with a CORS list it must be on it.
+    if (route.cors !== null && request.headers.origin !== undefined && !GatewayApi.#corsAllows(route, request.headers.origin)) {
+      return refuse(route.id, 403, 'ORIGIN_NOT_ALLOWED', 'this origin may not open a WebSocket on this route');
+    }
+    const admitted = await this.#admit(request, route, /** @type {import('../types.js').Logger} */ (log));
+    if (!admitted.ok) return refuse(route.id, admitted.status, admitted.code, admitted.message, admitted.headers);
+    if (!this.#enter(route)) {
+      this.metrics.gateway.routeBusy += 1;
+      return refuse(route.id, 503, 'ROUTE_BUSY', 'this route is at its concurrency limit, retry shortly', { 'retry-after': '1' });
+    }
+    const pool = /** @type {UpstreamPool} */ (this.pools.get(route.id));
+    const result = await this.ws.connect({ request, socket, head, route, pool, extra: admitted.extra, timeoutMs: route.timeoutMs ?? this.config.upstreamTimeoutMs }, {
+      onBreakerTransition: (u, from, to) => this.#breakerTransition(route.id, u.origin, from, to, /** @type {import('../types.js').Logger} */ (log)),
+      onUpstreamError: (u, err) => {
+        this.metrics.upstreamError(route.id);
+        log?.warn({ route: route.id, upstream: u.origin, err: err.message, reqId: request.id }, 'upstream attempt failed');
+      },
+      onClose: () => this.#leave(route),
+    });
+    finish(route.id, result.status, { upstream: result.upstream });
   };
+
+  /**
+   * The {@link import('../types.js').EdgeRequest} view of a raw handshake, under the same
+   * TRUST_PROXY rules Fastify applies to plain requests (client address, protocol, host, request id).
+   * @param {import('node:http').IncomingMessage} raw
+   * @param {import('node:stream').Duplex} socket
+   * @returns {import('../types.js').EdgeRequest}
+   */
+  #edgeRequest(raw, socket) {
+    const trusted = this.config.trustProxy;
+    const first = (/** @type {string|string[]|undefined} */ h) => String(Array.isArray(h) ? h[0] : (h ?? '')).split(',')[0].trim();
+    const remote = /** @type {import('node:net').Socket} */ (socket).remoteAddress ?? '';
+    const chain = trusted ? String(raw.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const encrypted = Boolean(/** @type {import('node:tls').TLSSocket} */ (socket).encrypted);
+    const host = (trusted && first(raw.headers['x-forwarded-host'])) || String(raw.headers.host ?? '');
+    return {
+      headers: raw.headers,
+      ip: chain[0] ?? remote,
+      ips: trusted ? [remote, ...[...chain].reverse()] : undefined,
+      protocol: (trusted && first(raw.headers['x-forwarded-proto'])) || (encrypted ? 'https' : 'http'),
+      hostname: RouteTable.hostOf(host),
+      id: GatewayApi.#inboundRequestId(raw.headers['x-request-id'], trusted) ?? randomUUID(),
+      method: raw.method ?? 'GET',
+      url: raw.url ?? '/',
+      trace: TraceContext.forRequest(/** @type {string|undefined} */ (raw.headers.traceparent), trusted),
+    };
+  }
+
+  /**
+   * Node hands every `Upgrade` request to an `upgrade` listener once one exists, and a refused one
+   * cannot fall back to the plain handler. So the listener is attached only while some route has
+   * `websocket: true`; a deployment without WebSocket routes treats Upgrade headers as before.
+   */
+  #syncUpgradeListener() {
+    const server = this.app?.server;
+    if (!server) return;
+    const wanted = this.routes.routes.some((r) => r.websocket);
+    const attached = server.listeners('upgrade').includes(this.#upgrade);
+    if (wanted && !attached) server.on('upgrade', this.#upgrade);
+    if (!wanted && attached) server.off('upgrade', this.#upgrade);
+  }
 
   /**
    * The string the policy counts: the client IP, the authenticated user id, or a hash of the
    * client's bearer token (so third-party API keys are limited without being stored anywhere).
    * @param {'ip'|'user'|'key'} kind
-   * @param {FastifyRequest} request
+   * @param {import('../types.js').EdgeRequest} request
    * @param {string|undefined} userId
    */
   static #subject(kind, request, userId) {
@@ -392,14 +587,10 @@ export class GatewayApi {
     const detail = {};
     let ok = true;
     await Promise.all(this.routes.routes.map(async (route) => {
-      const results = await Promise.all(route.upstreams.map(async (origin) => {
-        try {
-          const res = await fetch(`${origin}${route.healthPath}`, { signal: AbortSignal.timeout(2_000), redirect: 'manual' });
-          return res.ok;
-        } catch {
-          return false;
-        }
-      }));
+      const pool = this.pools.get(route.id);
+      // Probed through each upstream's own agent, so an upstream's TLS options (custom CA, client
+      // certificate) apply to readiness exactly as to traffic.
+      const results = await Promise.all((pool?.upstreams ?? []).map((u) => u.probe(route.healthPath, 2_000)));
       const healthy = results.filter(Boolean).length;
       detail[route.id] = `${healthy}/${route.upstreams.length}`;
       if (healthy === 0) ok = false;
@@ -435,15 +626,9 @@ export class GatewayApi {
       const pool = this.pools.get(route.id);
       if (!pool) return;
       await Promise.all(pool.upstreams.map(async (u) => {
-        let ok = false;
-        try { ok = (await fetch(`${u.origin}${route.healthPath}`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' })).ok; } catch { ok = false; }
+        const ok = await u.probe(route.healthPath, timeoutMs);
         if (ok) healthy += 1;
-        pool.observe(u, ok, {
-          onTransition: (_u, t) => {
-            this.metrics.breakerTransition(route.id, u.origin, t.from, t.to);
-            log.warn({ route: route.id, upstream: u.origin, from: t.from, to: t.to, cause: 'health-check' }, 'breaker transition');
-          },
-        });
+        pool.observe(u, ok, { onTransition: (_u, t) => this.#breakerTransition(route.id, u.origin, t.from, t.to, log, 'health-check') });
       }));
     }));
     return healthy;
@@ -451,6 +636,7 @@ export class GatewayApi {
 
   destroy() {
     if (this.healthTimer) clearInterval(this.healthTimer);
+    this.ws.closeAll();
     for (const p of this.pools.values()) p.destroy();
   }
 }

@@ -29,9 +29,13 @@ besides the console.
 
 ## Persistence
 
-None persisted, but `routes.json` (path from `ROUTES_FILE`, default `./routes.json`) is read at
+One runtime file: `DATA_DIR/breakers.json` (default `./data`), the circuit breaker states, written
+debounced (one write per second at most) and atomically (temp file + rename) on every transition and
+flushed at shutdown; restored at startup (see "Circuit breaker and live reload"). A missing, corrupt
+or foreign file means every breaker starts closed; a write failure is logged once and never stops
+the process. Besides that, `routes.json` (path from `ROUTES_FILE`, default `./routes.json`) is read at
 startup (`RouteTable.load`, `src/application.js`) and validated; a bad file stops the process with
-the exact problem (`ConfigError`). No database, no files written at runtime. As of Stage 9 it is
+the exact problem (`ConfigError`). No database. As of Stage 9 it is
 also re-read on `SIGHUP` — see "Circuit breaker and live reload" below.
 
 ## Health endpoint
@@ -49,15 +53,23 @@ error text leaves the process, since the route needs no credentials. Cached 15 s
 
 ## Graceful shutdown
 
-SIGTERM/SIGINT → `app.close()` (Fastify waits for in-flight proxied requests) → `auditClient.drain({
+SIGTERM/SIGINT → `app.close()` (a `preClose` hook first refuses new WebSocket handshakes and closes
+every open tunnel, then Fastify waits for in-flight proxied requests) → stop the health checks and
+write pending breaker states (`BreakerStore.flush()`) → `auditClient.drain({
 timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered refusal events with backoff until the
 buffer is empty or the budget is spent) → `auditClient.close()` (one last request per pending batch,
 no backoff; what still fails is lost and logged once) → destroy the upstream connection-pool
 keep-alive agents (`api.destroy()`) → exit 0. The force-exit timer is derived, not fixed:
-`Config.forceExitMs` = `UPSTREAM_TIMEOUT_MS` (30 000) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 40 000 ms
-by default (`src/application.js`). `unhandledRejection` runs the same shutdown and exits 1;
-`uncaughtException` exits immediately (no drain). PM2 `kill_timeout` is 45 000 ms and must stay
-above the force-exit timer; `test/shutdown.test.js` checks the default and raise both together.
+`Config.forceExitMs` = `UPSTREAM_TIMEOUT_MS` (30 000) + `BODY_IDLE_TIMEOUT_MS` (30 000) + `AUDIT_DRAIN_MS`
+(5 000) + 5 000 margin = 70 000 ms by default (`src/application.js`): an in-flight exchange may wait
+up to `UPSTREAM_TIMEOUT_MS` for its first byte and then keep the connection open while its body keeps
+moving, cut after `BODY_IDLE_TIMEOUT_MS` of silence. `unhandledRejection` runs the same shutdown and
+exits 1; `uncaughtException` exits immediately (no drain). PM2 `kill_timeout` is 75 000 ms (was 45 000
+before 1.39, which broke as soon as `UPSTREAM_TIMEOUT_MS` exceeded 35 s) and must stay above the
+force-exit timer; the Dockerfile names the same 75 s stop budget; `test/shutdown.test.js` checks the
+default and raise all of them together. Not part of the derivation (configured per route in
+`routes.json`, not in the environment): a route `timeoutMs` above `UPSTREAM_TIMEOUT_MS` and `retry`
+attempts, each of which may wait its own first-byte timeout; raise `kill_timeout` by hand for those.
 
 ## Resource limits
 
@@ -69,8 +81,10 @@ so a large upload does not sit in memory (`src/proxy.js`). `max_memory_restart` 
 ## Timeouts
 
 `UPSTREAM_TIMEOUT_MS` (default 30 000, per route overridable via `timeoutMs`): time to first byte
-from the upstream, once connected, and the longest pause allowed inside the response body (a
-stalled stream is destroyed and the exchange recorded with `aborted: "idle"`). `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): TCP connect.
+from the upstream, once connected. `BODY_IDLE_TIMEOUT_MS` (default 30 000): the longest pause allowed
+inside a request body (`408 REQUEST_BODY_TIMEOUT`, the attempt settles) or a response body (the
+stream is destroyed and the exchange recorded as `504` with `aborted: "idle"`, code `UPSTREAM_IDLE`).
+A client that disconnects before or during the response settles the attempt at once (`499`). `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): TCP connect.
 `RATELIMIT_TIMEOUT_MS` / `GEO_TIMEOUT_MS` (default 300 each): the two optional dependency calls.
 JWKS fetch/cache timing is jose's own defaults (not configured here).
 
@@ -84,6 +98,14 @@ failures, timeouts and upstream `5xx` responses all count as a breaker failure f
 (Stage 9); a client `4xx` never does, and a client aborting the request is never held against the
 upstream either (see "Circuit breaker and live reload" below).
 
+A route `retry` policy (`routes.json`) replaces the rule above for idempotent requests (safe methods,
+or any method carrying `Idempotency-Key`, whose body is then read up front within `bodyLimit` so it
+can be replayed): up to `attempts` (≤ 3) retries on the listed upstream answers (`502`, `503`, `504`,
+discarded before any byte reaches the client) or connect failures, while the route's retry budget
+lasts (retries per minute ≤ ⌈requests × `budgetPercent` / 100⌉). With fewer upstreams than attempts
+the same upstreams are tried again. Every retried failure still counts against that upstream's
+breaker. Metrics: `gateway_retries_total{route,reason}`, `gateway_retry_budget_exhausted_total{route}`.
+
 ## Idempotency
 
 The gateway itself performs no idempotent-vs-not distinction beyond the retry rule above; it has no
@@ -92,8 +114,9 @@ service's responsibility.
 
 ## Backup
 
-Nothing to back up: no database, no persistent files besides the operator-supplied `routes.json`
-(which should live in version control or the deployment config, not be treated as generated state).
+Nothing to back up: no database; `routes.json` is operator-supplied (version control or deployment
+config) and `DATA_DIR/breakers.json` is a cache of breaker states that may be lost at any time
+(every breaker then starts closed).
 
 ## Restore
 
@@ -105,7 +128,10 @@ Redeploy `routes.json` and restart. No data recovery needed.
 `gateway_requests_total{route,status}`, `gateway_request_duration_ms` histogram,
 `gateway_bytes_total{route,direction}`, `gateway_upstream_errors_total{route}`,
 `gateway_rejected_total{reason}` (`rate_limited`, `unauthorized`, `no_route`, `policy`,
-`policy_unavailable`), `gateway_dependency_errors_total{dependency}` (`ratelimit`, `geo`), uptime.
+`policy_unavailable`, `route_busy`), `gateway_dependency_errors_total{dependency}` (`ratelimit`, `geo`), uptime.
+1.39 adds `gateway_retries_total{route,reason}`, `gateway_retry_budget_exhausted_total{route}`,
+`gateway_route_inflight{route}` (gauge, exchanges plus open WebSockets), `gateway_ws_connections{route}`
+(gauge) and `gateway_ws_connections_total{route}`.
 Stage 9 adds `gateway_upstream_latency_ms` histogram (per route only — the time spent talking to
 the upstream, never labeled by raw URL, IP, user or request id, so cardinality stays bounded by the
 route count), and `gateway_upstream_breaker_state`/`gateway_upstream_breaker_failures` gauges plus
@@ -172,8 +198,9 @@ local `rateLimit` on a route is not a hard multi-instance ceiling.
   see below) decides — `true` lets the request through and increments
   `gateway_dependency_errors_total`; `false` answers `503 RATE_LIMIT_UNAVAILABLE`. `geo: true`
   routes always fail open (empty `X-Geo-*` headers), there is no fail-closed option for geo.
-- Process killed without SIGTERM (SIGKILL, OOM): in-flight requests are dropped mid-response; no
-  state to corrupt on restart since none is persisted.
+- Process killed without SIGTERM (SIGKILL, OOM): in-flight requests are dropped mid-response;
+  `breakers.json` is replaced atomically, so it holds either the previous or the latest states,
+  never a torn file (at most the last second of transitions is lost).
 - Misconfigured route referencing an `injectApiKey` env var that is unset, a `policy`/`geo` route
   with the corresponding service not configured, or (Stage 9) a `policy` block with no `failOpen`:
   caught at startup (`ConfigError`), the process refuses to start rather than serving broken routes.
@@ -229,11 +256,12 @@ it finishes against the exact upstream it started with, socket never dropped. Th
 keep-alive agents are deliberately not force-destroyed on reload (that would kill in-flight sockets)
 — their own idle-socket timeout (`UPSTREAM_CONNECT_TIMEOUT_MS`) reclaims them shortly after they go
 idle; only final process shutdown forcibly destroys whichever pools are current at that moment.
-Circuit breaker state is **not** migrated across a reload — new pools start every upstream `closed`;
-this is accepted as the minimum safe semantics (a stale breaker state describing upstream objects
-that no longer exist would be meaningless) and is not a security concern in this deployment model:
-`SIGHUP` requires OS-level signal privilege on the gateway process itself, never reachable from an
-HTTP client. A reload that fails validation changes nothing (old config keeps serving,
+Circuit breaker states carry over a reload (1.39) by route id and upstream origin, the same keys
+`breakers.json` uses at startup: an open breaker keeps its `openedAt` and the rest of its cooldown,
+one whose cooldown ran out or that was half-open comes back due for a probe (the next request claims
+it), a new route or upstream starts `closed`. PEM files of upstream `tls` blocks are read again, so a
+rotated CA or client certificate takes effect with the reload. `SIGHUP` requires OS-level signal
+privilege on the gateway process itself, never reachable from an HTTP client. A reload that fails validation changes nothing (old config keeps serving,
 `routesRevision` unchanged) and is logged as a structured error, never a crash. Overlapping `SIGHUP`s
 are serialized: one in flight coalesces a second into exactly one more pass, never two concurrent
 reloads racing each other's file reads. `GET /v1/info`'s `routesRevision` (`<file mtime>-<16 hex

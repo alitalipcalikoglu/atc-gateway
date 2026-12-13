@@ -12,13 +12,18 @@ info:
 x-gateway-proxy-note: >-
   Beyond the endpoints below, gateway reverse-proxies a deployment-configured set of routes read
   from routes.json at startup (id, host, pathPrefix, stripPrefix, upstreams, methods, auth,
-  injectApiKey, cors, rateLimit, bodyLimit, timeoutMs, healthPath, policy, geo). That route set is
+  injectApiKey, cors, rateLimit, bodyLimit, timeoutMs, healthPath, policy, geo, failFast, headers,
+  retry, websocket, maxConcurrent; an upstream may carry its own tls options). That route set is
   deployment configuration, not a fixed source-level contract — the actual proxied paths and
   methods differ per environment and are not enumerated as OpenAPI paths in this document. Each
   proxied route's own request/response contract lives in the target service's own openapi.yaml.
   Before any route is matched, a path (query excluded) with a `.` or `..` segment, an encoded dot,
   slash or backslash (`%2e`, `%2f`, `%5c`, any case) or a literal backslash is answered with
-  `400 { error: { code: INVALID_PATH } }` and never forwarded; no route sees it.
+  `400 { error: { code: INVALID_PATH } }` and never forwarded; no route sees it. Routes with
+  `websocket: true` also accept WebSocket handshakes (`GET` with `Upgrade: websocket`): the gateway
+  answers `101 Switching Protocols` relayed from the upstream, or one of the JSON errors below as a
+  plain HTTP response (`400 WEBSOCKET_NOT_ENABLED`, `403 ORIGIN_NOT_ALLOWED`, `503 SHUTTING_DOWN`
+  among them).
 paths:
   /openapi.yaml:
     get:
@@ -127,8 +132,8 @@ paths:
       description: >-
         Prometheus text exposition format: requests by route and status class, request and
         upstream latency histograms, byte counters, upstream errors, gateway-level rejection
-        counters, circuit breaker state/failures/transitions per route and upstream, process
-        uptime. The endpoint only exists when METRICS_TOKEN is configured — when it is not set,
+        counters, circuit breaker state/failures/transitions per route and upstream, retries and
+        retry-budget refusals, in-flight exchanges and open WebSockets per route, process uptime. The endpoint only exists when METRICS_TOKEN is configured — when it is not set,
         every request (regardless of credentials) gets 404, not 401.
       x-stack-visibility: operational
       security:
@@ -178,10 +183,14 @@ components:
               description: >-
                 Stable machine-readable error code. Own endpoints: `UNAUTHORIZED` (401, metrics token),
                 `NOT_FOUND` (404, metrics disabled or no route). Proxied routes, answered here before any
-                upstream: `INVALID_PATH` (400); `UNAUTHORIZED` (no token), `EXPIRED`, `INVALID` (401, with
-                `WWW-Authenticate`); `METHOD_NOT_ALLOWED` (405); `TOO_LARGE` (413); `RATE_LIMITED`, `BLOCKED`
-                (429); `UPSTREAM_UNREACHABLE`, `UPSTREAM_ERROR` (502); `AUTH_UNAVAILABLE`,
-                `RATE_LIMIT_UNAVAILABLE`, `NO_UPSTREAM` (503); `UPSTREAM_TIMEOUT` (504).
+                upstream: `INVALID_PATH`, `BODY_ERROR`, `WEBSOCKET_NOT_ENABLED` (400); `UNAUTHORIZED` (no
+                token), `EXPIRED`, `INVALID` (401, with `WWW-Authenticate`); `ORIGIN_NOT_ALLOWED` (403,
+                WebSocket handshake); `METHOD_NOT_ALLOWED` (405); `REQUEST_BODY_TIMEOUT` (408); `TOO_LARGE`
+                (413); `RATE_LIMITED`, `BLOCKED` (429); `UPSTREAM_UNREACHABLE`, `UPSTREAM_ERROR` (502);
+                `AUTH_UNAVAILABLE`, `RATE_LIMIT_UNAVAILABLE`, `NO_UPSTREAM`, `ROUTE_BUSY` (with
+                `Retry-After`), `SHUTTING_DOWN` (503); `UPSTREAM_TIMEOUT` (504). `UPSTREAM_IDLE` (504) and
+                `CLIENT_ABORTED` (499) are recorded in the access log only (the status line was already
+                sent, or the client is gone).
             message:
               type: string
             details:
@@ -232,7 +241,7 @@ components:
             deployment — that depends on routes.json and the RATELIMIT_/GEO_ environment variables.
           items:
             type: string
-          example: [jwt-auth, rate-limit-policy, upstream-health-tracking, geo-headers, cors, trace-propagation]
+          example: [jwt-auth, rate-limit-policy, upstream-health-tracking, geo-headers, cors, trace-propagation, denial-audit, header-rewrite, retry-budget, websocket, upstream-tls, route-concurrency, breaker-persistence]
         schemaVersion:
           type: "null"
           description: Always null — gateway has no database and no versioned schema.

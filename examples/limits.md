@@ -35,7 +35,7 @@ UPSTREAM_TIMEOUT_MS=30000
 "timeoutMs": 120000          # long uploads/downloads
 ```
 
-Measured until the upstream sends response headers. On expiry: `504 UPSTREAM_TIMEOUT`, the upstream is marked down for `UPSTREAM_COOLDOWN_MS`, and safe methods are retried once elsewhere (see [failover](upstream-failover.md)). After the headers the same value bounds every pause inside the body: a stream that sends nothing for `timeoutMs` is cut (the client sees a truncated response; the access log carries `aborted: "idle"`). A steadily flowing download of any length is never interrupted.
+Measured until the upstream sends response headers. On expiry: `504 UPSTREAM_TIMEOUT`, the upstream is marked down for `UPSTREAM_COOLDOWN_MS`, and safe methods are retried once elsewhere (see [failover](upstream-failover.md)). After the headers `BODY_IDLE_TIMEOUT_MS` (default 30 s) bounds every pause inside the body: a stream that sends nothing for that long is cut (the client sees a truncated response; the access log carries `status: 504`, `aborted: "idle"`), see [body idle timeout](body-idle-timeout.md). A steadily flowing download of any length is never interrupted.
 
 ## Methods
 

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { ConfigError, EnvReader } from './config.js';
+import { HeaderRewriter } from './header-rewriter.js';
 
 /** @typedef {import('./types.js').Route} Route */
 /** @typedef {import('./types.js').RoutesDocument} RoutesDocument */
@@ -13,7 +14,16 @@ const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
  */
 export class RouteTable {
   /** Every key a route object may carry; anything else is a typo and refused at parse time. */
-  static FIELDS = new Set(['id', 'host', 'pathPrefix', 'stripPrefix', 'upstreams', 'methods', 'auth', 'injectApiKey', 'cors', 'rateLimit', 'bodyLimit', 'timeoutMs', 'healthPath', 'policy', 'geo', 'failFast']);
+  static FIELDS = new Set(['id', 'host', 'pathPrefix', 'stripPrefix', 'upstreams', 'methods', 'auth', 'injectApiKey', 'cors', 'rateLimit', 'bodyLimit', 'timeoutMs', 'healthPath', 'policy', 'geo', 'failFast', 'headers', 'retry', 'websocket', 'maxConcurrent']);
+  /** Keys of the other objects in routes.json; unknown ones are refused like unknown route fields. */
+  static ROOT_FIELDS = new Set(['routes', 'jwt']);
+  static JWT_FIELDS = new Set(['jwksUrl', 'issuer', 'audience']);
+  static POLICY_FIELDS = new Set(['name', 'subject', 'cost', 'failOpen']);
+  static RETRY_FIELDS = new Set(['attempts', 'on', 'budgetPercent']);
+  static UPSTREAM_FIELDS = new Set(['url', 'tls']);
+  static TLS_FIELDS = new Set(['ca', 'cert', 'key', 'servername', 'rejectUnauthorized']);
+  static RETRY_ON = new Set([502, 503, 504, 'connect']);
+  static MAX_RETRY_ATTEMPTS = 3;
 
   /**
    * @param {Route[]} routes
@@ -53,6 +63,7 @@ export class RouteTable {
     // Upstreams and the JWKS URL are outbound URLs: https only, http with ALLOW_INSECURE_URLS=true (a local install).
     const v = new Validator({ allowInsecure: new EnvReader(env).boolean('ALLOW_INSECURE_URLS', false) });
     const root = v.object(doc, 'routes file');
+    v.only(root, RouteTable.ROOT_FIELDS, 'routes file');
     const list = v.array(root.routes, 'routes');
     if (list.length === 0) throw new ConfigError('routes must contain at least one route');
     const routes = list.map((item, i) => RouteTable.#route(v, item, `routes[${i}]`, env));
@@ -62,6 +73,7 @@ export class RouteTable {
     let jwt = null;
     if (root.jwt !== undefined && root.jwt !== null) {
       const j = v.object(root.jwt, 'jwt');
+      v.only(j, RouteTable.JWT_FIELDS, 'jwt');
       jwt = {
         jwksUrl: v.url(j.jwksUrl, 'jwt.jwksUrl'),
         issuer: v.string(j.issuer, 'jwt.issuer', 1, 500),
@@ -92,8 +104,11 @@ export class RouteTable {
       if (stripPrefix !== '' && pathPrefix !== stripPrefix && !pathPrefix.startsWith(`${stripPrefix}/`)) throw new ConfigError(`${where}.stripPrefix must be a prefix of pathPrefix ending at a / boundary`);
       if (stripPrefix === '') stripPrefix = null;
     }
-    const upstreams = v.array(o.upstreams, `${where}.upstreams`).map((u, i) => RouteTable.#origin(v.url(u, `${where}.upstreams[${i}]`), `${where}.upstreams[${i}]`));
+    /** @type {Record<string, import('./types.js').UpstreamTls>} */
+    const tls = {};
+    const upstreams = v.array(o.upstreams, `${where}.upstreams`).map((u, i) => RouteTable.#upstream(v, u, `${where}.upstreams[${i}]`, tls));
     if (upstreams.length === 0) throw new ConfigError(`${where}.upstreams must contain at least one origin`);
+    if (new Set(upstreams).size !== upstreams.length) throw new ConfigError(`${where}.upstreams lists the same origin twice`);
     let methods = null;
     if (o.methods !== undefined && o.methods !== null) {
       methods = v.array(o.methods, `${where}.methods`).map((m, i) => v.string(m, `${where}.methods[${i}]`, 3, 7).toUpperCase());
@@ -115,12 +130,15 @@ export class RouteTable {
       cors = v.array(o.cors, `${where}.cors`).map((c, i) => v.string(c, `${where}.cors[${i}]`, 1, 300).toLowerCase());
       for (const c of cors) if (c !== '*' && !/^https?:\/\/[^\s/]+$/.test(c)) throw new ConfigError(`${where}.cors entry "${c}" must be an origin or *`);
     }
+    const websocket = o.websocket === undefined || o.websocket === null ? false : v.boolean(o.websocket, `${where}.websocket`);
+    if (websocket && methods && !methods.includes('GET')) throw new ConfigError(`${where}.websocket needs GET in methods (the handshake is a GET)`);
     return {
       id,
       host: o.host === undefined || o.host === null ? null : v.string(o.host, `${where}.host`, 1, 253).toLowerCase(),
       pathPrefix,
       stripPrefix,
       upstreams,
+      tls,
       methods,
       auth: /** @type {'none'|'user'} */ (auth),
       injectApiKey,
@@ -132,7 +150,72 @@ export class RouteTable {
       policy: RouteTable.#policy(v, o.policy, `${where}.policy`, auth),
       geo: o.geo === undefined || o.geo === null ? false : v.boolean(o.geo, `${where}.geo`),
       failFast: o.failFast === undefined || o.failFast === null ? false : v.boolean(o.failFast, `${where}.failFast`),
+      headers: o.headers === undefined || o.headers === null ? null : HeaderRewriter.parse(v, o.headers, `${where}.headers`, { auth, injectsKey: injectApiKey !== null }),
+      retry: RouteTable.#retry(v, o.retry, `${where}.retry`),
+      websocket,
+      maxConcurrent: o.maxConcurrent === undefined || o.maxConcurrent === null ? null : v.integer(o.maxConcurrent, `${where}.maxConcurrent`, 1),
     };
+  }
+
+  /**
+   * `{ attempts, on, budgetPercent }`: retries for idempotent requests only (GET/HEAD/OPTIONS, or any
+   * method carrying `Idempotency-Key`), at most three, on the listed upstream answers or connect
+   * failures, and only while the route's retry budget for the current minute lasts.
+   * @param {Validator} v
+   * @param {unknown} raw
+   * @param {string} where
+   * @returns {import('./types.js').RetryPolicy|null}
+   */
+  static #retry(v, raw, where) {
+    if (raw === undefined || raw === null) return null;
+    const o = v.object(raw, where);
+    v.only(o, RouteTable.RETRY_FIELDS, where);
+    const attempts = v.integer(o.attempts, `${where}.attempts`, 1);
+    if (attempts > RouteTable.MAX_RETRY_ATTEMPTS) throw new ConfigError(`${where}.attempts must be <= ${RouteTable.MAX_RETRY_ATTEMPTS}`);
+    const list = o.on === undefined ? [502, 503, 504, 'connect'] : v.array(o.on, `${where}.on`);
+    if (list.length === 0) throw new ConfigError(`${where}.on must name at least one trigger`);
+    /** @type {Set<number|'connect'>} */
+    const on = new Set();
+    for (const t of list) {
+      if (!RouteTable.RETRY_ON.has(/** @type {any} */ (t))) throw new ConfigError(`${where}.on accepts 502, 503, 504 and "connect", got ${JSON.stringify(t)}`);
+      on.add(/** @type {number|'connect'} */ (t));
+    }
+    const budgetPercent = o.budgetPercent === undefined ? 20 : v.integer(o.budgetPercent, `${where}.budgetPercent`, 1);
+    if (budgetPercent > 100) throw new ConfigError(`${where}.budgetPercent must be <= 100`);
+    return { attempts, on, budgetPercent };
+  }
+
+  /**
+   * An upstream is an origin string, or `{ url, tls: { ca, cert, key, servername, rejectUnauthorized } }`
+   * for an https upstream with its own trust store or a client certificate. PEM paths are read here,
+   * so a reload (SIGHUP) picks up rotated files and a missing file fails the load, not a request.
+   * @param {Validator} v
+   * @param {unknown} raw
+   * @param {string} where
+   * @param {Record<string, import('./types.js').UpstreamTls>} tls  Filled with the origin's options.
+   */
+  static #upstream(v, raw, where, tls) {
+    if (typeof raw === 'string') return RouteTable.#origin(v.url(raw, where), where);
+    const o = v.object(raw, where);
+    v.only(o, RouteTable.UPSTREAM_FIELDS, where);
+    const origin = RouteTable.#origin(v.url(o.url, `${where}.url`), `${where}.url`);
+    if (o.tls === undefined || o.tls === null) return origin;
+    if (!origin.startsWith('https:')) throw new ConfigError(`${where}.tls needs an https upstream`);
+    const t = v.object(o.tls, `${where}.tls`);
+    v.only(t, RouteTable.TLS_FIELDS, `${where}.tls`);
+    const pem = (/** @type {string} */ k) => {
+      if (t[k] === undefined || t[k] === null) return null;
+      const path = v.string(t[k], `${where}.tls.${k}`, 1, 1000);
+      try { return readFileSync(path, 'utf8'); } catch (err) { throw new ConfigError(`${where}.tls.${k}: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`); }
+    };
+    const cert = pem('cert');
+    const key = pem('key');
+    if ((cert === null) !== (key === null)) throw new ConfigError(`${where}.tls.cert and ${where}.tls.key must be set together`);
+    const rejectUnauthorized = t.rejectUnauthorized === undefined || t.rejectUnauthorized === null ? true : v.boolean(t.rejectUnauthorized, `${where}.tls.rejectUnauthorized`);
+    if (!rejectUnauthorized && !v.allowInsecure) throw new ConfigError(`${where}.tls.rejectUnauthorized false is only accepted with ALLOW_INSECURE_URLS=true (a local install)`);
+    const servername = t.servername === undefined || t.servername === null ? null : v.string(t.servername, `${where}.tls.servername`, 1, 253);
+    tls[origin] = { ca: pem('ca'), cert, key, servername, rejectUnauthorized };
+    return origin;
   }
 
   /**
@@ -145,6 +228,7 @@ export class RouteTable {
   static #policy(v, raw, where, auth) {
     if (raw === undefined || raw === null) return null;
     const o = v.object(raw, where);
+    v.only(o, RouteTable.POLICY_FIELDS, where);
     const name = v.string(o.name, `${where}.name`, 1, 80);
     if (!/^[a-z0-9]+([.\-_][a-z0-9]+)*$/.test(name)) throw new ConfigError(`${where}.name must be a ratelimit policy name (lower-case segments)`);
     const subject = o.subject === undefined ? 'ip' : v.string(o.subject, `${where}.subject`, 2, 4);
@@ -209,10 +293,20 @@ export class RouteTable {
 }
 
 /** Tiny structural validator producing ConfigError messages with a location. */
-class Validator {
+export class Validator {
   /** @param {{ allowInsecure?: boolean }} [opts] */
   constructor({ allowInsecure = false } = {}) {
     this.allowInsecure = allowInsecure;
+  }
+
+  /**
+   * Refuses keys outside `allowed`: a typo must fail the load, never silently disable a setting.
+   * @param {Record<string, unknown>} o
+   * @param {Set<string>} allowed
+   * @param {string} where
+   */
+  only(o, allowed, where) {
+    for (const k of Object.keys(o)) if (!allowed.has(k)) throw new ConfigError(`${where}.${k} is not a known field (known: ${[...allowed].join(', ')})`);
   }
 
   /** @param {unknown} v @param {string} where */

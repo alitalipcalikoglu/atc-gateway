@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { AuditClient } from './audit-client.js';
+import { BreakerStore } from './breaker-store.js';
 import { Config, ConfigError } from './config.js';
 import { DenialAudit } from './denial-audit.js';
 import { GeoClient } from './geo-client.js';
@@ -38,7 +39,8 @@ export class Application {
     Application.#checkIntegrations(config, routes, this.policies, this.geo);
     this.auditClient = new AuditClient({ target: config.audit ? { url: config.audit.url, apiKey: config.audit.apiKey } : null });
     this.denials = new DenialAudit(this.auditClient, { sampleSec: config.audit?.sampleSec ?? 10 });
-    this.api = new GatewayApi({ config, routes, jwt: this.jwt, policies: this.policies, geo: this.geo, routesRevision: revision, denials: this.denials, audit: this.auditClient });
+    this.breakerStore = new BreakerStore(config.dataDir);
+    this.api = new GatewayApi({ config, routes, jwt: this.jwt, policies: this.policies, geo: this.geo, routesRevision: revision, denials: this.denials, audit: this.auditClient, breakerStore: this.breakerStore });
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
     this.shuttingDown = false;
@@ -78,6 +80,7 @@ export class Application {
     const app = await this.api.build();
     this.app = app;
     this.auditClient.logger = app.log;
+    this.breakerStore.logger = app.log;
     this.auditClient.start();
     this.#installSignalHandlers(app.log);
     await app.listen({ port: this.config.port, host: this.config.host });
@@ -86,6 +89,7 @@ export class Application {
       tls: this.config.tls !== null,
       routes: this.routes.routes.map((r) => ({ id: r.id, host: r.host, prefix: r.pathPrefix, upstreams: r.upstreams.length, auth: r.auth, injectsKey: r.injectApiKey !== null, policy: r.policy?.name ?? null, geo: r.geo })),
       integrations: { ratelimit: this.policies !== null, geo: this.geo !== null },
+      breakersRestored: this.api.restoredBreakers ?? 0,
       jwt: this.routes.jwt ? { issuer: this.routes.jwt.issuer, audience: this.routes.jwt.audience } : null,
     }, this.config.tls ? 'serving HTTPS' : 'serving plain HTTP');
     if (process.send) process.send('ready'); // PM2 wait_ready
@@ -98,14 +102,19 @@ export class Application {
     this.shuttingDown = true;
     const log = /** @type {import('./types.js').Logger} */ (this.app?.log ?? console);
     log.info({ reason }, 'shutting down');
-    // Order and budget: app.close() finishes proxied requests, the audit drain keeps delivering refusals for
-    // AUDIT_DRAIN_MS, close() makes one last attempt; forceExitMs is derived in Config, kill_timeout exceeds it.
+    // Order and budget: app.close() closes open WebSockets and finishes proxied requests (first byte within
+    // UPSTREAM_TIMEOUT_MS, then bodies cut after BODY_IDLE_TIMEOUT_MS of silence), the health checks stop and
+    // the breaker states are written, the audit drain keeps delivering refusals for AUDIT_DRAIN_MS, close()
+    // makes one last attempt; forceExitMs is derived in Config, kill_timeout exceeds it.
     const forceExit = setTimeout(() => {
       log.error('shutdown timed out, exiting');
       process.exit(1);
     }, this.config.forceExitMs).unref();
     try {
       await this.app?.close();
+      if (this.api.healthTimer) clearInterval(this.api.healthTimer);
+      this.breakerStore.flush();
+      this.breakerStore.stop();
       const left = await this.auditClient.drain({ timeoutMs: this.config.auditDrainMs });
       if (left.pending) log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost');
       await this.auditClient.close();

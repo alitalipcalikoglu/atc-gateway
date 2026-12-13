@@ -30,18 +30,35 @@ import https from 'node:https';
 export class Upstream {
   /**
    * @param {string} origin
-   * @param {{ connectTimeoutMs: number }} o
+   * @param {{ connectTimeoutMs: number, tls?: import('./types.js').UpstreamTls|null }} o
    */
-  constructor(origin, { connectTimeoutMs }) {
+  constructor(origin, { connectTimeoutMs, tls = null }) {
     this.origin = origin;
     this.url = new URL(origin);
     this.tls = this.url.protocol === 'https:';
-    const AgentClass = this.tls ? https.Agent : http.Agent;
-    this.agent = new AgentClass({ keepAlive: true, maxSockets: 256, maxFreeSockets: 32, timeout: connectTimeoutMs, scheduling: 'lifo' });
+    /**
+     * TLS options of an https upstream with its own trust store or client certificate (routes.json
+     * `tls`); the keep-alive agent and every WebSocket handshake use them. Empty for the default
+     * system trust store.
+     * @type {{ ca?: string, cert?: string, key?: string, servername?: string, rejectUnauthorized?: boolean }}
+     */
+    this.tlsOptions = {};
+    if (this.tls && tls) {
+      if (tls.ca) this.tlsOptions.ca = tls.ca;
+      if (tls.cert) this.tlsOptions.cert = tls.cert;
+      if (tls.key) this.tlsOptions.key = tls.key;
+      if (tls.servername) this.tlsOptions.servername = tls.servername;
+      this.tlsOptions.rejectUnauthorized = tls.rejectUnauthorized;
+    }
+    this.agent = this.tls
+      ? new https.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 32, timeout: connectTimeoutMs, scheduling: 'lifo', ...this.tlsOptions })
+      : new http.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 32, timeout: connectTimeoutMs, scheduling: 'lifo' });
     /** @type {BreakerState} */
     this.state = 'closed';
     /** Epoch ms until which an `open` upstream is skipped (meaningless once `closed`). */
     this.downUntil = 0;
+    /** Epoch ms the breaker last opened; persisted so a restart keeps the cooldown it was in. */
+    this.openedAt = 0;
     /** Consecutive failures while `closed`; irrelevant once `open`/`half-open`. */
     this.failures = 0;
     /**
@@ -57,6 +74,25 @@ export class Upstream {
 
   get client() {
     return this.tls ? https : http;
+  }
+
+  /**
+   * GET `path` through this upstream's own agent (so its TLS options apply) and report whether it
+   * answered 2xx within `timeoutMs`. Used by `/ready` and the active health checks.
+   * @param {string} path
+   * @param {number} timeoutMs
+   * @returns {Promise<boolean>}
+   */
+  probe(path, timeoutMs) {
+    return new Promise((resolve) => {
+      const req = this.client.request({ protocol: this.url.protocol, hostname: this.url.hostname, port: this.url.port || (this.tls ? 443 : 80), method: 'GET', path, agent: this.agent, headers: { host: this.url.host } }, (res) => {
+        res.resume();
+        resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300);
+      });
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')));
+      req.on('error', () => resolve(false));
+      req.end();
+    });
   }
 
   /**
@@ -114,17 +150,42 @@ export class Upstream {
   recordFailure(threshold, cooldownMs, now) {
     const from = this.state;
     this.failures += 1;
-    if (from === 'half-open') {
+    if (from === 'half-open' || (from === 'closed' && this.failures >= threshold)) {
       this.state = 'open';
-      this.downUntil = now + cooldownMs;
-      return { from, to: 'open' };
-    }
-    if (from === 'closed' && this.failures >= threshold) {
-      this.state = 'open';
+      this.openedAt = now;
       this.downUntil = now + cooldownMs;
       return { from, to: 'open' };
     }
     return null;
+  }
+
+  /** @returns {{ state: BreakerState, openedAt: number, failures: number }} */
+  snapshot() {
+    return { state: this.state, openedAt: this.openedAt, failures: this.failures };
+  }
+
+  /**
+   * Restores a persisted or carried-over breaker. An open breaker keeps its `openedAt`, so it stays
+   * skipped only for what is left of its cooldown; one whose cooldown has run out (or that was
+   * half-open when saved, its probe lost with the old process) comes back due for a probe, so the
+   * next request becomes the half-open probe. Returns the transition when the state changed.
+   * @param {{ state: BreakerState, openedAt: number, failures: number }} saved
+   * @param {number} cooldownMs
+   * @param {number} now
+   * @returns {Transition|null}
+   */
+  restore(saved, cooldownMs, now) {
+    const from = this.state;
+    if (saved.state === 'closed') {
+      this.failures = Math.max(0, Math.floor(saved.failures) || 0);
+      return null;
+    }
+    this.state = 'open';
+    this.failures = Math.max(1, Math.floor(saved.failures) || 1);
+    this.openedAt = Math.min(saved.openedAt, now);
+    this.downUntil = saved.state === 'open' ? Math.max(0, this.openedAt + cooldownMs) : 0;
+    if (this.downUntil <= now) this.downUntil = 0;
+    return from === 'open' ? null : { from, to: 'open' };
   }
 
   destroy() {
@@ -148,10 +209,10 @@ export class Upstream {
 export class UpstreamPool {
   /**
    * @param {string[]} origins
-   * @param {{ connectTimeoutMs: number, cooldownMs: number, breakerThreshold: number }} o
+   * @param {{ connectTimeoutMs: number, cooldownMs: number, breakerThreshold: number, tls?: Record<string, import('./types.js').UpstreamTls> }} o
    */
   constructor(origins, o) {
-    this.upstreams = origins.map((origin) => new Upstream(origin, o));
+    this.upstreams = origins.map((origin) => new Upstream(origin, { connectTimeoutMs: o.connectTimeoutMs, tls: o.tls?.[origin] ?? null }));
     this.cooldownMs = o.cooldownMs;
     this.breakerThreshold = o.breakerThreshold;
     this.cursor = 0;

@@ -29,6 +29,7 @@ export class Config {
     this.ratelimit = v.ratelimit;
     this.geo = v.geo;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     Object.freeze(this);
   }
 
@@ -43,6 +44,15 @@ export class Config {
   }
 
   static LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
+  /** Room for the close calls (server, upstream agents) after the longest proxied request and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+
+  /**
+   * Force-exit budget of a graceful shutdown: the longest proxied request (`UPSTREAM_TIMEOUT_MS`, time
+   * to the upstream's first byte) plus the audit drain budget plus a margin for the close calls. PM2's
+   * `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   */
+  get forceExitMs() { return this.upstreamTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   static fromEnv(env = process.env) {
     const r = new EnvReader(env);
@@ -76,6 +86,7 @@ export class Config {
       ratelimit: Config.#service(r, 'RATELIMIT', { timeoutMs: r.integer('RATELIMIT_TIMEOUT_MS', 300, { min: 50 }) }),
       geo: Config.#service(r, 'GEO', { timeoutMs: r.integer('GEO_TIMEOUT_MS', 300, { min: 50 }), cacheSec: r.integer('GEO_CACHE_SEC', 600, { min: 1 }) }),
       audit: Config.#service(r, 'AUDIT', { sampleSec: r.integer('AUDIT_SAMPLE_SEC', 10, { min: 0, max: 3_600 }) }),
+      auditDrainMs: r.integer('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       serverName,
     });
   }

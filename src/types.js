@@ -14,6 +14,7 @@
  * @property {number} rateLimitMax          Default requests per minute per client IP.
  * @property {number} bodyLimit             Default request body limit in bytes.
  * @property {number} upstreamTimeoutMs     Time to first response byte.
+ * @property {number} auditDrainMs          Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
  * @property {number} upstreamConnectTimeoutMs
  * @property {number} upstreamCooldownMs    How long a failed upstream is skipped.
  * @property {number} upstreamBreakerThreshold  Consecutive failures before the breaker opens.

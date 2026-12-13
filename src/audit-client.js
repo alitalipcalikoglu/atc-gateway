@@ -61,13 +61,47 @@ export class AuditClient {
     this.timer.unref();
   }
 
-  async flush() {
+  async flush() { await this.#flushAll({}); }
+
+  /** Events still waiting to be sent. */
+  pendingCount() { return this.buffer.length; }
+
+  /**
+   * Shutdown step one: stop the timer and keep flushing with the normal backoff until the buffer is
+   * empty or `timeoutMs` is spent. Resolves with what is left; `close()` then makes one last attempt.
+   * @param {{ timeoutMs?: number }} [o]
+   */
+  async drain({ timeoutMs = 10_000 } = {}) {
+    this.#stopTimer();
+    if (!this.target) return { pending: 0, timedOut: false };
+    const deadline = Date.now() + timeoutMs;
+    while (this.buffer.length && Date.now() < deadline) {
+      if (this.flushing) { await this.sleep(Math.min(50, Math.max(0, deadline - Date.now()))); continue; }
+      await this.#flushAll({ deadline });
+    }
+    return { pending: this.buffer.length, timedOut: this.buffer.length > 0 };
+  }
+
+  /** Shutdown step two: one request per pending batch, no backoff; what still fails is dropped with the process. */
+  async close() {
+    this.#stopTimer();
+    if (this.flushing) return;
+    await this.#flushAll({ attempts: 1 });
+  }
+
+  #stopTimer() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** @param {{ attempts?: number, deadline?: number }} o */
+  async #flushAll(o) {
     if (!this.target || this.flushing || this.buffer.length === 0) return;
     this.flushing = true;
     try {
       while (this.buffer.length) {
         const events = this.buffer.slice(0, this.batchSize);
-        if (!(await this.#send(events))) return;
+        if (!(await this.#send(events, o))) return;
         this.buffer.splice(0, events.length);
       }
     } finally {
@@ -75,17 +109,18 @@ export class AuditClient {
     }
   }
 
-  async close() {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    await this.flush();
-  }
-
-  /** @param {object[]} events @returns {Promise<boolean>} true when accepted or dropped for good */
-  async #send(events) {
+  /**
+   * @param {object[]} events @param {{ attempts?: number, deadline?: number }} [o]
+   * @returns {Promise<boolean>} true when accepted or dropped for good
+   */
+  async #send(events, { attempts = AuditClient.MAX_ATTEMPTS, deadline = Infinity } = {}) {
     const target = /** @type {{ url: string, apiKey: string }} */ (this.target);
-    for (let attempt = 0; attempt < AuditClient.MAX_ATTEMPTS; attempt += 1) {
-      if (attempt > 0) await this.sleep(Math.min(10_000, 500 * 2 ** attempt));
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (attempt > 0) {
+        const wait = Math.min(10_000, 500 * 2 ** attempt);
+        if (Date.now() + wait > deadline) break;
+        await this.sleep(wait);
+      }
       try {
         const res = await this.fetch(`${target.url}/v1/events/batch`, {
           method: 'POST',
@@ -94,13 +129,13 @@ export class AuditClient {
           signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (res.ok) { this.stats.sent += events.length; return true; }
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        if (res.status >= 300 && res.status < 500 && res.status !== 429) {
           this.logger.error({ status: res.status, events: events.length }, 'audit batch rejected, dropping');
           this.stats.dropped += events.length;
           return true;
         }
       } catch (err) {
-        if (attempt === AuditClient.MAX_ATTEMPTS - 1) this.logger.warn({ err: err instanceof Error ? err.message : String(err), events: events.length }, 'audit service unreachable, keeping events for the next flush');
+        if (attempt === attempts - 1) this.logger.warn({ err: err instanceof Error ? err.message : String(err), events: events.length }, 'audit service unreachable, keeping events for the next flush');
       }
     }
     this.stats.failed += 1;

@@ -98,12 +98,16 @@ export class Application {
     this.shuttingDown = true;
     const log = /** @type {import('./types.js').Logger} */ (this.app?.log ?? console);
     log.info({ reason }, 'shutting down');
+    // Order and budget: app.close() finishes proxied requests, the audit drain keeps delivering refusals for
+    // AUDIT_DRAIN_MS, close() makes one last attempt; forceExitMs is derived in Config, kill_timeout exceeds it.
     const forceExit = setTimeout(() => {
       log.error('shutdown timed out, exiting');
       process.exit(1);
-    }, this.config.upstreamTimeoutMs + 5_000).unref();
+    }, this.config.forceExitMs).unref();
     try {
       await this.app?.close();
+      const left = await this.auditClient.drain({ timeoutMs: this.config.auditDrainMs });
+      if (left.pending) log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost');
       await this.auditClient.close();
       this.api.destroy();
       clearTimeout(forceExit);

@@ -130,6 +130,8 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 See [.env.example](.env.example). Nothing is required except the environment variables named by `injectApiKey` entries in your routes. `METRICS_TOKEN` enables `/metrics`.
 
+Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `UPSTREAM_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 = 40 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 45 000 ms and must stay above it when you raise either variable. See [docs/READINESS.md](docs/READINESS.md).
+
 ## Upgrading
 
 For the general upgrade procedure (pull, `npm ci`, backup, restart, confirm readiness), see

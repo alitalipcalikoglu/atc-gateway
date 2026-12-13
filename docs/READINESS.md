@@ -49,11 +49,15 @@ error text leaves the process, since the route needs no credentials. Cached 15 s
 
 ## Graceful shutdown
 
-SIGTERM/SIGINT → `app.close()` (Fastify waits for in-flight requests) → destroy the upstream
-connection-pool keep-alive agents (`api.destroy()`) → exit. Force-exit timer is
-`UPSTREAM_TIMEOUT_MS + 5000` ms (default 35 s) (`src/application.js`). `unhandledRejection` runs
-the same shutdown; `uncaughtException` exits immediately (no drain). PM2 `kill_timeout` should be
-set at or above the force-exit timer plus a small margin.
+SIGTERM/SIGINT → `app.close()` (Fastify waits for in-flight proxied requests) → `auditClient.drain({
+timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered refusal events with backoff until the
+buffer is empty or the budget is spent) → `auditClient.close()` (one last request per pending batch,
+no backoff; what still fails is lost and logged once) → destroy the upstream connection-pool
+keep-alive agents (`api.destroy()`) → exit 0. The force-exit timer is derived, not fixed:
+`Config.forceExitMs` = `UPSTREAM_TIMEOUT_MS` (30 000) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 40 000 ms
+by default (`src/application.js`). `unhandledRejection` runs the same shutdown and exits 1;
+`uncaughtException` exits immediately (no drain). PM2 `kill_timeout` is 45 000 ms and must stay
+above the force-exit timer; `test/shutdown.test.js` checks the default and raise both together.
 
 ## Resource limits
 

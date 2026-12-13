@@ -10,7 +10,9 @@
   },
   "type": "module",
   "main": "src/index.js",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch --env-file=.env src/index.js",
@@ -18,7 +20,7 @@
     "typecheck": "tsc -p jsconfig.json"
   },
   "dependencies": {
-    "fastify": "5.12.5",
+    "fastify": "5.12.9",
     "jose": "6.2.12"
   },
   "devDependencies": {

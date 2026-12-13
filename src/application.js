@@ -92,7 +92,8 @@ export class Application {
   }
 
   /** @param {string} reason */
-  async shutdown(reason) {
+  /** @param {string} reason @param {number} [exitCode] */
+  async shutdown(reason, exitCode = 0) {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     const log = /** @type {import('./types.js').Logger} */ (this.app?.log ?? console);
@@ -107,7 +108,7 @@ export class Application {
       this.api.destroy();
       clearTimeout(forceExit);
       log.info('shutdown complete');
-      process.exit(0);
+      process.exit(exitCode);
     } catch (err) {
       log.error({ err }, 'shutdown failed');
       process.exit(1);
@@ -170,7 +171,7 @@ export class Application {
     process.on('SIGHUP', () => { this.reload(log).catch((err) => log.fatal({ err }, 'SIGHUP handling failed unexpectedly')); });
     process.on('unhandledRejection', (reason) => {
       log.fatal({ err: reason }, 'unhandled rejection');
-      this.shutdown('unhandledRejection');
+      this.shutdown('unhandledRejection', 1);
     });
     process.on('uncaughtException', (err) => {
       log.fatal({ err }, 'uncaught exception');

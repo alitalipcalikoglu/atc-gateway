@@ -226,11 +226,11 @@ export class GatewayApi {
     const started = process.hrtime.bigint();
     const path = request.url.split('?')[0];
     const log = request.log;
-    const finish = (/** @type {string} */ routeId, /** @type {number} */ status, /** @type {{ upstream?: string, bytesIn?: number, bytesOut?: number, upstreamMs?: number }} */ extra = {}) => {
+    const finish = (/** @type {string} */ routeId, /** @type {number} */ status, /** @type {{ upstream?: string, bytesIn?: number, bytesOut?: number, upstreamMs?: number, aborted?: string }} */ extra = {}) => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       this.metrics.observe(routeId, status, durationMs, extra);
       if (extra.upstreamMs !== undefined) this.metrics.observeUpstreamLatency(routeId, extra.upstreamMs);
-      log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
+      log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
     };
 
     // Defense in depth for routes that inject a server key: never forward a path an upstream
@@ -356,7 +356,8 @@ export class GatewayApi {
           log.warn({ route: route.id, upstream: u.origin, from, to }, 'breaker transition');
         },
       });
-      finish(route.id, r.status, { upstream: r.upstream.origin, bytesIn: r.bytesIn, bytesOut: r.bytesOut, upstreamMs: r.upstreamMs });
+      // A client that went away mid-body is logged as 499 (the status the upstream sent never reached it whole).
+      finish(route.id, r.aborted === 'client' ? 499 : r.status, { upstream: r.upstream.origin, bytesIn: r.bytesIn, bytesOut: r.bytesOut, upstreamMs: r.upstreamMs, aborted: r.aborted });
       return reply;
     } catch (err) {
       const status = err instanceof ProxyError ? err.statusCode : 502;

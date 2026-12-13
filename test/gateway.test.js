@@ -26,6 +26,8 @@ const echo = createServer((req, res) => {
     if (p.endsWith('/slow')) return setTimeout(() => res.writeHead(200).end('late'), 1500);
     if (p.endsWith('/big')) { res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '200000' }); return res.end(Buffer.alloc(200000, 7)); }
     if (p.endsWith('/nocontent')) return res.writeHead(204).end();
+    if (p.endsWith('/drip')) { res.writeHead(200, { 'content-type': 'application/octet-stream' }); const t = setInterval(() => res.write('.'), 20); res.on('close', () => clearInterval(t)); return; }
+    if (p.endsWith('/stall')) { res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.write('head'); return; }
     if (p.endsWith('/hop')) return res.writeHead(200, { connection: 'close', 'transfer-encoding': 'chunked', server: 'secret-server/9', 'x-powered-by': 'php', 'x-keep': 'yes' }).end('h');
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() }));
@@ -42,7 +44,7 @@ const jwks = createServer(async (_req, res) => {
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ keys: [{ ...jwk, kid: 'k1', alg: 'ES256', use: 'sig' }] }));
 });
 
-/** @param {Record<string, unknown>} [claims] @param {{ issuer?: string, expiresIn?: string }} [o] */
+/** @param {Record<string, unknown>} [claims] @param {{ issuer?: string, expiresIn?: string|number }} [o] */
 async function token(claims = {}, { issuer = 'https://auth.test.local', expiresIn = '5m' } = {}) {
   const key = await importPKCS8(pkcs8, 'ES256');
   return new SignJWT({ sid: 's1', email: 'u@test.local', email_verified: true, ...claims })
@@ -61,6 +63,7 @@ before(async () => {
   doc.routes.push({ id: 'flaky', pathPrefix: '/flaky/', upstreams: ['http://127.0.0.1:1', origin(flaky)] });
   doc.routes.push({ id: 'slow', pathPrefix: '/slow/', stripPrefix: '/slow', upstreams: [origin(echo)], timeoutMs: 300 });
   doc.routes.push({ id: 'dead', pathPrefix: '/dead/', upstreams: ['http://127.0.0.1:1'] });
+  doc.routes.push({ id: 'ff', pathPrefix: '/ff/', upstreams: ['http://127.0.0.1:1'], failFast: true });
   const routes = RouteTable.parse(doc, routesEnv);
   const config = testConfig({ METRICS_TOKEN: 'm'.repeat(40), RATE_LIMIT_MAX: '1000', BODY_LIMIT: '10000' });
   api = new GatewayApi({ config, routes, jwt: new JwtVerifier(/** @type {any} */ (routes.jwt)), logger: silentLog });
@@ -277,4 +280,61 @@ test('RateLimiter: the bucket table is capped, expired entries go first and a fl
   for (let i = 0; i < max + 50; i++) rl.hit(`flood${i}`, 10, 5_000_000);
   assert.ok(rl.size <= max, `size ${rl.size} stays within the cap`);
   assert.equal(rl.hit('flood-last', 1, 5_000_000).allowed, true);
+});
+
+/** Counter value for one route/status from /metrics. @param {string} route @param {string} status */
+async function requestsTotal(route, status) {
+  const body = (await app.inject({ url: '/metrics', headers: { authorization: `Bearer ${'m'.repeat(40)}` } })).body;
+  const m = body.match(new RegExp(`gateway_requests_total\\{route="${route}",status="${status}"\\} (\\d+)`));
+  return m ? Number(m[1]) : 0;
+}
+
+test('a client that aborts mid-body and an upstream body that stalls both settle the exchange: counted, logged, no hang', async () => {
+  if (!app.server.listening) await app.listen({ port: 0, host: '127.0.0.1' });
+  const address = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (app.server.address()).port}`;
+  const before499 = await requestsTotal('files', '4xx');
+  await new Promise((resolve, reject) => {
+    const req = request(`${address}/files/drip`, (res) => {
+      res.once('data', () => { req.destroy(); resolve(undefined); });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  for (let i = 0; i < 50 && (await requestsTotal('files', '4xx')) === before499; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await requestsTotal('files', '4xx'), before499 + 1, 'the aborted request is recorded as 499');
+
+  const beforeSlow = await requestsTotal('slow', '2xx');
+  const t0 = Date.now();
+  const outcome = await new Promise((resolve) => {
+    const req = request(`${address}/slow/stall`, (res) => {
+      let got = '';
+      res.on('data', (c) => { got += c; });
+      res.on('close', () => resolve({ got, complete: res.complete }));
+      res.on('error', () => {});
+    });
+    req.on('error', (err) => resolve({ got: '', complete: false, err }));
+    req.end();
+  });
+  assert.ok(Date.now() - t0 < 1_500, 'the stalled body is cut after the route timeout (300 ms), not held forever');
+  assert.equal(outcome.complete, false, 'the client sees a truncated response, not a clean end');
+  assert.equal(await requestsTotal('slow', '2xx'), beforeSlow + 1, 'the exchange is still counted');
+});
+
+test('failFast: a route whose only upstream is open answers 503 NO_UPSTREAM with Retry-After instead of riding along', async () => {
+  let res = await app.inject({ url: '/ff/x' });
+  assert.equal(res.statusCode, 502, 'the first attempt is a real connection failure, which opens the breaker');
+  res = await app.inject({ url: '/ff/x' });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.json().error.code, 'NO_UPSTREAM');
+  assert.equal(res.headers['retry-after'], '10');
+  res = await app.inject({ url: '/dead/x' });
+  assert.equal(res.statusCode, 502, 'without failFast the request still rides along and gets the real error');
+});
+
+test('JWT: 30 s of clock skew on exp is tolerated, more is not', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  let res = await app.inject({ url: '/api/media/files', headers: { authorization: `Bearer ${await token({}, { expiresIn: now - 10 })}` } });
+  assert.equal(res.statusCode, 200, res.body);
+  res = await app.inject({ url: '/api/media/files', headers: { authorization: `Bearer ${await token({}, { expiresIn: now - 60 })}` } });
+  assert.equal(res.statusCode, 401);
 });

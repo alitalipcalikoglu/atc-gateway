@@ -76,5 +76,6 @@ node --input-type=module -e "import { RouteTable } from './src/route-table.js'; 
 | `cors` | string[] | origins or `"*"` |
 | `rateLimit` | int | per IP per minute |
 | `bodyLimit` | int | bytes |
-| `timeoutMs` | int | to first response byte |
+| `timeoutMs` | int | to first response byte, and longest pause inside the body |
 | `healthPath` | string | default `/health` |
+| `failFast` | bool | default `false`; `true` = `503 NO_UPSTREAM` + `Retry-After` when every upstream is cooling down |

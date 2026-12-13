@@ -63,7 +63,8 @@ so a large upload does not sit in memory (`src/proxy.js`). `max_memory_restart` 
 ## Timeouts
 
 `UPSTREAM_TIMEOUT_MS` (default 30 000, per route overridable via `timeoutMs`): time to first byte
-from the upstream, once connected. `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): TCP connect.
+from the upstream, once connected, and the longest pause allowed inside the response body (a
+stalled stream is destroyed and the exchange recorded with `aborted: "idle"`). `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): TCP connect.
 `RATELIMIT_TIMEOUT_MS` / `GEO_TIMEOUT_MS` (default 300 each): the two optional dependency calls.
 JWKS fetch/cache timing is jose's own defaults (not configured here).
 
@@ -184,7 +185,10 @@ transition table is exercised deterministically in tests without real timers. A 
 the breaker and resets its failure count; a probe failure re-opens it and restarts the cooldown. If
 every upstream on a route is `open`, the pool still returns one deterministically (round-robin
 order) rather than manufacture a `503` — the pre-existing "no deadlock" guarantee — without that
-ride-along attempt ever claiming a second concurrent probe on the same upstream.
+ride-along attempt ever claiming a second concurrent probe on the same upstream. A route with
+`failFast: true` opts out of the ride-along: it gets `503 NO_UPSTREAM` with `Retry-After` set to the
+cooldown. Active health checks (`observe`) are ignored while an upstream is `half-open`: the probe in
+flight is the single decider of that episode.
 
 **Attempt ownership (Stage 9.1)**: `UpstreamPool#next()` returns not just an `Upstream` but an
 `Attempt` descriptor — `{ kind: 'ordinary' }`, `{ kind: 'probe', generation }` or

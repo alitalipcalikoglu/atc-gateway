@@ -41,6 +41,7 @@
  * @property {number|null} bodyLimit       Bytes override.
  * @property {number|null} timeoutMs       Upstream timeout override.
  * @property {string} healthPath           Upstream path polled by /ready.
+ * @property {boolean} failFast             With every upstream open and no probe due, answer 503 at once instead of riding along on a dead host.
  * @property {RoutePolicy|null} policy     Central rate limit policy checked through the ratelimit service.
  * @property {boolean} geo                 Add X-Geo-Country / X-Geo-Timezone / X-Geo-Continent from the geo service.
  */

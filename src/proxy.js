@@ -61,7 +61,9 @@ export class Proxy {
     }
     const proto = request.protocol;
     out.host = upstream.url.host;
-    out['x-forwarded-for'] = request.ip;
+    // With TRUST_PROXY the inbound chain is kept (client first, the hop we saw last); without it the
+    // header is rebuilt from the socket, so a client cannot forge an earlier hop.
+    out['x-forwarded-for'] = request.ips ? [...request.ips].reverse().join(', ') : request.ip;
     out['x-forwarded-proto'] = proto;
     out['x-forwarded-host'] = request.hostname;
     out['x-real-ip'] = request.ip;
@@ -99,7 +101,7 @@ export class Proxy {
    * @param {UpstreamPool} pool
    * @param {Record<string, string>} extraHeaders
    * @param {{ onUpstreamError: (u: Upstream, err: Error) => void, onBreakerTransition?: (u: Upstream, from: string, to: string) => void }} hooks
-   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, upstreamMs: number }>}
+   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, upstreamMs: number, aborted?: 'client'|'upstream'|'idle' }>}
    */
   async forward(request, reply, route, pool, extraHeaders, hooks) {
     const method = request.method;
@@ -115,8 +117,11 @@ export class Proxy {
     const tried = [];
     const upstreamStarted = process.hrtime.bigint();
     for (;;) {
-      const picked = pool.next({ exclude: tried, onTransition });
-      if (!picked) throw new ProxyError(503, 'NO_UPSTREAM', 'no upstream available');
+      const picked = pool.next({ exclude: tried, onTransition, failFast: route.failFast });
+      if (!picked) {
+        reply.header('retry-after', String(Math.max(1, Math.ceil(pool.cooldownMs / 1000))));
+        throw new ProxyError(503, 'NO_UPSTREAM', 'no upstream available');
+      }
       const { upstream, attempt } = picked;
       tried.push(upstream);
       try {
@@ -155,7 +160,7 @@ export class Proxy {
    * @param {string} path
    * @param {Record<string, string>} extraHeaders
    * @param {{ hasBody: boolean, bodyLimit: number, timeoutMs: number }} o
-   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number }>}
+   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, aborted?: 'client'|'upstream'|'idle' }>}
    */
   #attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs }) {
     return new Promise((resolve, reject) => {
@@ -198,16 +203,34 @@ export class Proxy {
         const status = res.statusCode ?? 502;
         reply.code(status).headers(this.responseHeaders(res.headers));
         let bytesOut = 0;
-        const finish = () => resolve({ upstream, status, bytesIn, bytesOut });
+        let done = false;
+        // Every way the exchange can end settles the promise exactly once: a hung promise would mean
+        // no access log, no metrics, no breaker verdict and a leaked closure per aborted request.
+        /** @param {'client'|'upstream'|'idle'} [aborted] */
+        const finish = (aborted) => {
+          if (done) return;
+          done = true;
+          clearTimeout(idle);
+          resolve({ upstream, status, bytesIn, bytesOut, aborted });
+        };
+        // The timer above covered time-to-headers only; a body that stalls would otherwise hold the
+        // client and this promise forever. Reset on every chunk.
+        const idle = setTimeout(() => {
+          res.destroy();
+          counter.destroy(new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream body stalled for ${timeoutMs}ms`));
+          finish('idle');
+        }, timeoutMs);
+        idle.unref();
         if (request.method === 'HEAD' || BODYLESS_STATUS.has(status)) {
           res.resume();
           reply.send();
           return finish();
         }
-        const counter = new Transform({ transform(chunk, _e, cb) { bytesOut += chunk.length; cb(null, chunk); } });
-        res.on('error', () => counter.destroy());
-        res.on('end', finish);
-        request.raw.on('close', () => { if (!res.complete) res.destroy(); });
+        const counter = new Transform({ transform(chunk, _e, cb) { bytesOut += chunk.length; idle.refresh(); cb(null, chunk); } });
+        res.on('error', (err) => { counter.destroy(err); finish('upstream'); });
+        res.on('end', () => finish());
+        res.on('close', () => { if (!res.complete) counter.destroy(new ProxyError(502, 'UPSTREAM_ERROR', 'upstream closed mid-body')); finish(res.complete ? undefined : 'upstream'); });
+        request.raw.on('close', () => { if (!res.complete) { res.destroy(); finish('client'); } });
         reply.send(res.pipe(counter));
       });
 

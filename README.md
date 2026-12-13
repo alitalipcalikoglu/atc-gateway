@@ -57,20 +57,21 @@ npm run typecheck
 | Field | Meaning |
 |---|---|
 | `id` | Lower-case identifier used in logs and metrics. |
-| `host` | Optional exact host (no port). Lets one gateway front several domains. |
+| `host` | Optional exact host (no port; an IPv6 literal keeps its brackets, `[::1]`). Lets one gateway front several domains. |
 | `pathPrefix` | `/api/media/` matches `/api/media` and `/api/media/...`; `/` matches everything. |
-| `stripPrefix` | Removed from the path before forwarding. Must be a prefix of `pathPrefix`. |
+| `stripPrefix` | Removed from the path before forwarding. Must be `pathPrefix` itself or end at a `/` boundary inside it (`/api/med` is refused for `/api/media/`). |
 | `upstreams` | One or more origins, `http://host:port`. Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. |
 | `methods` | Allow-list; anything else gets `405`. |
 | `auth` | `none` (default) or `user`: a valid access token from the auth service is required. |
 | `injectApiKey` | Name of an environment variable whose value is sent upstream as `Authorization: Bearer …`. The client's `Authorization` header is dropped. |
 | `cors` | Allowed browser origins (or `*`). Preflights are answered by the gateway. Omit for non-browser routes. |
-| `rateLimit`, `bodyLimit`, `timeoutMs` | Per-route overrides of the defaults in `.env`. |
+| `rateLimit`, `bodyLimit`, `timeoutMs` | Per-route overrides of the defaults in `.env`. `timeoutMs` bounds both the wait for response headers and any pause inside the response body; a stalled body is cut and the client sees a truncated response. |
+| `failFast` | `true`: when every upstream of the route is open (cooling down) and no probe is due, answer `503 NO_UPSTREAM` with `Retry-After` at once instead of trying a known-dead host and waiting out its timeout. Default `false` (one request always rides along, so a route with one upstream recovers without waiting for the cooldown). |
 | `healthPath` | Polled by `/ready` and the active health checks; default `/health`. |
 | `policy` | `{ "name", "subject": "ip" \| "user" \| "key", "cost", "failOpen" }`: check the ratelimit service's policy per client IP, authenticated user or hashed bearer token before forwarding (`RATELIMIT_URL` / `RATELIMIT_API_KEY`). `failOpen` is **required** whenever `policy` is set — no default; decide explicitly per route whether traffic goes through (`true`) or gets `503` (`false`) when the ratelimit service is unavailable. A public route with `subject: "ip"` and `failOpen: true` logs a startup warning (not a startup failure) — it means abuse protection disappears while ratelimit is down. |
 | `geo` | `true` adds `X-Geo-Country`, `X-Geo-Timezone`, `X-Geo-Continent` from the geo service (`GEO_URL` / `GEO_API_KEY`), cached per address; client-sent `X-Geo-*` headers are always dropped. |
 
-`jwt` (required when any route uses `auth: "user"`): `jwksUrl`, `issuer`, `audience` matching the auth service's configuration.
+`jwt` (required when any route uses `auth: "user"`): `jwksUrl`, `issuer`, `audience` matching the auth service's configuration. Tokens are verified with 30 s of clock tolerance on `exp`/`nbf`. Unknown route fields are refused at startup (a typo never silently disables a limit).
 
 ### What happens to a request
 
@@ -111,7 +112,7 @@ These paths are reserved and never forwarded.
 ## Working with the other services
 
 - Give the gateway its own key in each service (`AUTH_API_KEYS=gateway:…`, `MEDIA_API_KEYS=gateway:…`) and reference them from `routes.json` via `injectApiKey`. Rotating a key is a `.env` change and a restart.
-- The auth service reads the end user's address from `X-Client-IP`, which the gateway always sets from the real client (spoof-proof). Set `TRUST_PROXY=true` only when a CDN or load balancer in front of the gateway sets `X-Forwarded-For`.
+- The auth service reads the end user's address from `X-Client-IP`, which the gateway always sets from the real client (spoof-proof). Set `TRUST_PROXY=true` only when a CDN or load balancer in front of the gateway sets `X-Forwarded-For`; the gateway then forwards the whole inbound chain (client first, then every hop) and appends the address it saw, otherwise the header is rebuilt from the socket address alone. A client that disconnects mid-response is logged with status `499` and `aborted: "client"`; a response body cut by the gateway carries `aborted: "idle"` (upstream stalled) or `"upstream"` (upstream closed early).
 - Point the auth service's `JWT_ISSUER` at the gateway's public URL and expose `/.well-known/jwks.json` through a route (see the example), so any consumer can verify tokens.
 - WebSockets and HTTP/2 to upstreams are not proxied; upstream connections are HTTP/1.1 keep-alive.
 

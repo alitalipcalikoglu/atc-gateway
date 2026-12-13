@@ -25,6 +25,9 @@ export class RateLimiter {
     if (!b && this.buckets.size >= RateLimiter.MAX_BUCKETS) this.#evict(now);
     if (!b || b.resetAt <= now) {
       b = { count: 0, resetAt: now + RateLimiter.WINDOW_MS };
+      // Delete first so a reset bucket moves to the end of the Map: eviction (insertion order) must
+      // take the oldest buckets, not the busiest ones that merely kept their original slot.
+      this.buckets.delete(key);
       this.buckets.set(key, b);
     }
     b.count += 1;

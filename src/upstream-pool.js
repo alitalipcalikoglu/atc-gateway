@@ -158,10 +158,12 @@ export class UpstreamPool {
   }
 
   /**
-   * @param {{ exclude?: Upstream[], now?: number, onTransition?: (u: Upstream, t: Transition) => void }} [o]
+   * @param {{ exclude?: Upstream[], now?: number, onTransition?: (u: Upstream, t: Transition) => void, failFast?: boolean }} [o]
+   *   `failFast`: no pass-3 ride-along; when every upstream is open and no probe is due the answer is
+   *   `undefined` (the caller fails at once instead of waiting a full timeout on a known-dead host).
    * @returns {{ upstream: Upstream, attempt: Attempt }|undefined}
    */
-  next({ exclude = [], now = Date.now(), onTransition } = {}) {
+  next({ exclude = [], now = Date.now(), onTransition, failFast = false } = {}) {
     const n = this.upstreams.length;
     // Pass 1: an ordinary closed (healthy) upstream.
     for (let i = 0; i < n; i++) {
@@ -187,7 +189,8 @@ export class UpstreamPool {
     }
     // Pass 3: all down (still cooling down, or their one probe is already in flight) — deterministic
     // fallback so the request always gets a real attempt, never a manufactured deadlock. Explicitly
-    // non-authoritative: see `fail`/`succeed` below.
+    // non-authoritative: see `fail`/`succeed` below. Routes with `failFast` skip it.
+    if (failFast) return undefined;
     for (let i = 0; i < n; i++) {
       const u = this.upstreams[(this.cursor + i) % n];
       if (exclude.includes(u)) continue;
@@ -233,6 +236,9 @@ export class UpstreamPool {
    * @param {{ now?: number, onTransition?: (u: Upstream, t: Transition) => void }} [o]
    */
   observe(u, healthy, { now = Date.now(), onTransition } = {}) {
+    // While a half-open probe is in flight that probe is the only decider; a health result landing
+    // in the same window would otherwise flip the breaker under it (two deciders, one episode).
+    if (u.state === 'half-open') return;
     const t = healthy ? u.recordSuccess() : u.recordFailure(this.breakerThreshold, this.cooldownMs, now);
     if (t) onTransition?.(u, t);
   }

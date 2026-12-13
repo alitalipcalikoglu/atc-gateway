@@ -12,6 +12,9 @@ const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
  * beats a host-agnostic one with the same prefix.
  */
 export class RouteTable {
+  /** Every key a route object may carry; anything else is a typo and refused at parse time. */
+  static FIELDS = new Set(['id', 'host', 'pathPrefix', 'stripPrefix', 'upstreams', 'methods', 'auth', 'injectApiKey', 'cors', 'rateLimit', 'bodyLimit', 'timeoutMs', 'healthPath', 'policy', 'geo', 'failFast']);
+
   /**
    * @param {Route[]} routes
    * @param {import('./types.js').JwtSettings|null} jwt
@@ -76,6 +79,7 @@ export class RouteTable {
    */
   static #route(v, item, where, env) {
     const o = v.object(item, where);
+    for (const k of Object.keys(o)) if (!RouteTable.FIELDS.has(k)) throw new ConfigError(`${where}.${k} is not a route field (typo? known: ${[...RouteTable.FIELDS].join(', ')})`);
     const id = v.string(o.id, `${where}.id`, 1, 60);
     if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new ConfigError(`${where}.id must be lower-case letters, digits and dashes`);
     const pathPrefix = v.string(o.pathPrefix, `${where}.pathPrefix`, 1, 500);
@@ -83,7 +87,8 @@ export class RouteTable {
     let stripPrefix = o.stripPrefix === undefined || o.stripPrefix === null ? null : v.string(o.stripPrefix, `${where}.stripPrefix`, 1, 500);
     if (stripPrefix !== null) {
       stripPrefix = stripPrefix.replace(/\/+$/, '');
-      if (stripPrefix !== '' && !pathPrefix.startsWith(stripPrefix)) throw new ConfigError(`${where}.stripPrefix must be a prefix of pathPrefix`);
+      // A segment boundary, not a string prefix: "/api/med" stripped from "/api/media/x" would leave "/ia/x".
+      if (stripPrefix !== '' && pathPrefix !== stripPrefix && !pathPrefix.startsWith(`${stripPrefix}/`)) throw new ConfigError(`${where}.stripPrefix must be a prefix of pathPrefix ending at a / boundary`);
       if (stripPrefix === '') stripPrefix = null;
     }
     const upstreams = v.array(o.upstreams, `${where}.upstreams`).map((u, i) => RouteTable.#origin(v.url(u, `${where}.upstreams[${i}]`), `${where}.upstreams[${i}]`));
@@ -125,6 +130,7 @@ export class RouteTable {
       healthPath: o.healthPath === undefined || o.healthPath === null ? '/health' : v.string(o.healthPath, `${where}.healthPath`, 1, 200),
       policy: RouteTable.#policy(v, o.policy, `${where}.policy`, auth),
       geo: o.geo === undefined || o.geo === null ? false : v.boolean(o.geo, `${where}.geo`),
+      failFast: o.failFast === undefined || o.failFast === null ? false : v.boolean(o.failFast, `${where}.failFast`),
     };
   }
 
@@ -163,8 +169,18 @@ export class RouteTable {
    * @returns {Route|undefined}
    */
   match(host, path) {
-    const h = host.split(':')[0].toLowerCase();
+    const h = RouteTable.hostOf(host);
     return this.routes.find((r) => (r.host === null || r.host === h) && RouteTable.#prefixMatches(r.pathPrefix, path));
+  }
+
+  /**
+   * Host header without its port; an IPv6 literal (`[::1]:3000`) keeps its brackets and colons.
+   * @param {string} host
+   */
+  static hostOf(host) {
+    const h = host.trim().toLowerCase();
+    if (h.startsWith('[')) { const end = h.indexOf(']'); return end === -1 ? h : h.slice(0, end + 1); }
+    return h.split(':')[0];
   }
 
   /**
@@ -185,6 +201,7 @@ export class RouteTable {
    */
   static rewrite(route, path) {
     if (!route.stripPrefix) return path;
+    if (path !== route.stripPrefix && !path.startsWith(`${route.stripPrefix}/`)) return path;
     const rest = path.slice(route.stripPrefix.length);
     return rest.startsWith('/') ? rest : `/${rest}`;
   }

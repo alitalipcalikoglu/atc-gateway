@@ -101,3 +101,54 @@ test('RateLimiter counts per key within a minute window', () => {
   rl.hit('x', 1, 200_000);
   assert.equal(rl.size, 1, 'expired buckets swept, only the fresh key remains');
 });
+
+test('RouteTable: unknown route fields, stripPrefix off a segment boundary, IPv6 hosts, failFast', () => {
+  const dead = 'http://127.0.0.1:1';
+  assert.throws(() => testRoutes({}, { routes: [{ id: 'a', pathPrefix: '/a/', upstreams: [dead], stripPrefx: '/a' }] }), (/** @type {any} */ e) => e instanceof ConfigError && /stripPrefx is not a route field/.test(e.message));
+  assert.throws(() => testRoutes({}, { routes: [{ id: 'a', pathPrefix: '/api/media/', upstreams: [dead], stripPrefix: '/api/med' }] }), (/** @type {any} */ e) => e instanceof ConfigError && /boundary/.test(e.message));
+  const t = testRoutes({}, { routes: [
+    { id: 'v6', host: '[::1]', pathPrefix: '/', upstreams: [dead], failFast: true },
+    { id: 'media', pathPrefix: '/api/media/', stripPrefix: '/api/media', upstreams: [dead] },
+  ] });
+  assert.equal(t.match('[::1]:3000', '/x')?.id, 'v6');
+  assert.equal(t.match('[::1]:3000', '/x')?.failFast, true);
+  assert.equal(t.match('example.test:3000', '/x'), undefined);
+  const media = /** @type {import('../src/types.js').Route} */ (t.match('x', '/api/media/files'));
+  assert.equal(media.failFast, false);
+  assert.equal(RouteTable.rewrite(media, '/api/media/files'), '/files');
+  assert.equal(RouteTable.rewrite(media, '/api/media'), '/');
+  assert.equal(RouteTable.rewrite(media, '/api/mediafiles'), '/api/mediafiles', 'no strip off a segment boundary');
+});
+
+test('Config: LOG_LEVEL must be a pino level', () => {
+  assert.throws(() => testConfig({ LOG_LEVEL: 'verbose' }), (/** @type {any} */ e) => e instanceof ConfigError && /LOG_LEVEL/.test(e.message));
+  assert.equal(testConfig({ LOG_LEVEL: 'debug' }).logLevel, 'debug');
+});
+
+test('RateLimiter: a bucket whose window reset moves to the back of the eviction order', () => {
+  const rl = new RateLimiter();
+  rl.hit('busy', 10, 1_000);
+  for (let i = 1; i < RateLimiter.MAX_BUCKETS; i++) rl.hit(`k${i}`, 10, 2_000);
+  const later = 2_000 + RateLimiter.WINDOW_MS - 1; // "busy" has expired and resets; the others are still live
+  rl.hit('busy', 10, later);
+  rl.hit('new', 10, later); // over the cap: eviction takes the oldest live insertions, not "busy"
+  assert.equal(rl.hit('busy', 10, later).remaining, 8, '"busy" kept its fresh window (two hits in it)');
+});
+
+test('UpstreamPool: a health result while a probe is in flight does not decide the episode; failFast skips the ride-along', () => {
+  const pool = new UpstreamPool(['http://127.0.0.1:1'], { connectTimeoutMs: 100, cooldownMs: 1_000, breakerThreshold: 1 });
+  const [u] = pool.upstreams;
+  const first = /** @type {NonNullable<ReturnType<typeof pool.next>>} */ (pool.next({ now: 0 }));
+  pool.fail(u, first.attempt, { now: 0 });
+  assert.equal(u.state, 'open');
+  assert.equal(pool.next({ now: 10, failFast: true }), undefined, 'cooling down: no attempt at all');
+  assert.equal(pool.next({ now: 10 })?.attempt.kind, 'ride-along');
+  const probe = pool.next({ now: 1_000 });
+  assert.equal(probe?.attempt.kind, 'probe');
+  pool.observe(u, true, { now: 1_001 });
+  assert.equal(u.state, 'half-open', 'the health check does not close the breaker under the probe');
+  pool.observe(u, false, { now: 1_001 });
+  assert.equal(u.state, 'half-open');
+  pool.succeed(u, /** @type {any} */ (probe).attempt);
+  assert.equal(u.state, 'closed');
+});

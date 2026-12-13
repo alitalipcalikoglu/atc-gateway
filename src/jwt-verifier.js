@@ -19,6 +19,9 @@ export class JwtError extends Error {
 export class JwtVerifier {
   static ALG = 'ES256';
 
+  /** Skew allowed between the issuer's clock and ours when checking `exp`, `nbf` and `iat`. */
+  static CLOCK_TOLERANCE_SEC = 30;
+
   /** @param {import('./types.js').JwtSettings} s */
   constructor(s) {
     this.issuer = s.issuer;
@@ -32,7 +35,7 @@ export class JwtVerifier {
    */
   async verify(token) {
     try {
-      const { payload } = await jwtVerify(token, this.jwks, { algorithms: [JwtVerifier.ALG], issuer: this.issuer, audience: this.audience });
+      const { payload } = await jwtVerify(token, this.jwks, { algorithms: [JwtVerifier.ALG], issuer: this.issuer, audience: this.audience, clockTolerance: JwtVerifier.CLOCK_TOLERANCE_SEC });
       if (typeof payload.sub !== 'string' || typeof payload.sid !== 'string') throw new JwtError('INVALID', 'token lacks sub or sid');
       return /** @type {any} */ (payload);
     } catch (err) {

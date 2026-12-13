@@ -36,6 +36,14 @@ export class Config {
    * @param {NodeJS.ProcessEnv} [env]
    * @returns {Config}
    */
+  /** @param {string} level */
+  static #logLevel(level) {
+    if (!Config.LOG_LEVELS.has(level)) throw new ConfigError(`LOG_LEVEL must be one of ${[...Config.LOG_LEVELS].join(', ')}`);
+    return level;
+  }
+
+  static LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
+
   static fromEnv(env = process.env) {
     const r = new EnvReader(env);
     const certPath = r.optional('TLS_CERT_PATH');
@@ -48,7 +56,7 @@ export class Config {
     return new Config({
       port: r.integer('PORT', 3000, { min: 1, max: 65535 }),
       host: r.optional('HOST') || '0.0.0.0',
-      logLevel: r.optional('LOG_LEVEL') || 'info',
+      logLevel: Config.#logLevel(r.optional('LOG_LEVEL') || 'info'),
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       routesFile: r.optional('ROUTES_FILE') || './routes.json',

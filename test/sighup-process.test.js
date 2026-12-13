@@ -47,7 +47,7 @@ test('SIGHUP end to end: a real signal to a real process triggers a real reload;
 
   const port = await freePort();
   const child = spawn(process.execPath, [fixture], {
-    env: { ...process.env, ROUTES_FILE: routesFile, LOG_LEVEL: 'info', PORT: String(port) },
+    env: { ...process.env, ROUTES_FILE: routesFile, LOG_LEVEL: 'info', PORT: String(port), ALLOW_INSECURE_URLS: 'true' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';

@@ -5,7 +5,7 @@ export const SECRET = 'k'.repeat(40);
 
 /** @param {Record<string, string>} [overrides] */
 export function testConfig(overrides = {}) {
-  return Config.fromEnv({ LOG_LEVEL: 'silent', ROUTES_FILE: '/dev/null', ...overrides });
+  return Config.fromEnv({ LOG_LEVEL: 'silent', ROUTES_FILE: '/dev/null', ALLOW_INSECURE_URLS: 'true', ...overrides });
 }
 
 /**
@@ -26,7 +26,7 @@ export function routesDoc(origins, extra = {}) {
   };
 }
 
-export const routesEnv = { MEDIA_API_KEY: SECRET, AUTH_API_KEY: 'a'.repeat(40) };
+export const routesEnv = { MEDIA_API_KEY: SECRET, AUTH_API_KEY: 'a'.repeat(40), ALLOW_INSECURE_URLS: 'true' }; // test upstreams are plain http on loopback
 
 /** @param {Parameters<typeof routesDoc>[0]} origins @param {object} [extra] */
 export function testRoutes(origins = {}, extra = {}) {

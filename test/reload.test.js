@@ -8,6 +8,9 @@ import { Application } from '../src/application.js';
 import { RouteTable } from '../src/route-table.js';
 import { capturingLog, testConfig } from './helpers.js';
 
+// Reloads read routes.json against process.env; the test backends are plain http on loopback.
+process.env.ALLOW_INSECURE_URLS = 'true';
+
 /** @param {import('node:http').Server} s */
 const origin = (s) => `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (s.address()).port}`;
 /** @param {import('node:http').Server} s */

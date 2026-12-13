@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { ConfigError } from './config.js';
+import { ConfigError, EnvReader } from './config.js';
 
 /** @typedef {import('./types.js').Route} Route */
 /** @typedef {import('./types.js').RoutesDocument} RoutesDocument */
@@ -50,7 +50,8 @@ export class RouteTable {
    * @param {NodeJS.ProcessEnv} env
    */
   static parse(doc, env) {
-    const v = new Validator();
+    // Upstreams and the JWKS URL are outbound URLs: https only, http with ALLOW_INSECURE_URLS=true (a local install).
+    const v = new Validator({ allowInsecure: new EnvReader(env).boolean('ALLOW_INSECURE_URLS', false) });
     const root = v.object(doc, 'routes file');
     const list = v.array(root.routes, 'routes');
     if (list.length === 0) throw new ConfigError('routes must contain at least one route');
@@ -209,6 +210,11 @@ export class RouteTable {
 
 /** Tiny structural validator producing ConfigError messages with a location. */
 class Validator {
+  /** @param {{ allowInsecure?: boolean }} [opts] */
+  constructor({ allowInsecure = false } = {}) {
+    this.allowInsecure = allowInsecure;
+  }
+
   /** @param {unknown} v @param {string} where */
   boolean(v, where) {
     if (typeof v !== 'boolean') throw new ConfigError(`${where} must be true or false`);
@@ -269,6 +275,7 @@ class Validator {
       throw new ConfigError(`${where} must be an absolute URL`);
     }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new ConfigError(`${where} must use http or https`);
+    if (u.protocol === 'http:' && !this.allowInsecure) throw new ConfigError(`${where} must use https (http only with ALLOW_INSECURE_URLS=true, for a local install)`);
     return s;
   }
 }

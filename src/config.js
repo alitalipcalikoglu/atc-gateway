@@ -54,7 +54,7 @@ export class Config {
     const serverName = r.optional('SERVER_NAME') || 'atc-gateway';
     if (!/^[A-Za-z0-9._-]{1,40}$/.test(serverName)) throw new ConfigError('SERVER_NAME must match [A-Za-z0-9._-]{1,40}');
     return new Config({
-      port: r.integer('PORT', 3000, { min: 1, max: 65535 }),
+      port: r.port('PORT', 3000),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: Config.#logLevel(r.optional('LOG_LEVEL') || 'info'),
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -88,18 +88,22 @@ export class Config {
    * @returns {({ url: string, apiKey: string } & T)|null}
    */
   static #service(r, prefix, extra) {
-    const url = r.optional(`${prefix}_URL`).replace(/\/+$/, '');
+    const url = r.url(`${prefix}_URL`); // https only, http with ALLOW_INSECURE_URLS=true (a local install)
     const apiKey = r.optional(`${prefix}_API_KEY`);
     if (!url && !apiKey) return null;
     if (!url || !apiKey) throw new ConfigError(`${prefix}_URL and ${prefix}_API_KEY must be set together`);
-    if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError(`${prefix}_URL must be an absolute http(s) URL`);
     if (apiKey.length < 32) throw new ConfigError(`${prefix}_API_KEY must be at least 32 characters`);
     return { url, apiKey, ...extra };
   }
 }
 
 /** Typed accessors over a raw environment map. */
-class EnvReader {
+/**
+ * Environment reader. The gateway deliberately has no service-core dependency (see gateway-api.js), so
+ * this mirrors core's `EnvReader` surface where the gateway needs it: `port()` and `url()` apply the
+ * same platform rules with the same messages.
+ */
+export class EnvReader {
   /** @param {NodeJS.ProcessEnv} env */
   constructor(env) {
     this.env = env;
@@ -123,6 +127,37 @@ class EnvReader {
     if (range.min !== undefined && n < range.min) throw new ConfigError(`${name} must be >= ${range.min}`);
     if (range.max !== undefined && n > range.max) throw new ConfigError(`${name} must be <= ${range.max}`);
     return n;
+  }
+
+  /**
+   * A TCP port, 1..65535. `0` (an ephemeral port) is accepted only with `ALLOW_EPHEMERAL_PORT=true`,
+   * which test helpers set; a production configuration cannot bind an unpredictable port by mistake.
+   * @param {string} name
+   * @param {number} fallback
+   */
+  port(name, fallback) {
+    const n = this.integer(name, fallback, { min: 0, max: 65_535 });
+    if (n === 0 && !this.boolean('ALLOW_EPHEMERAL_PORT', false)) throw new ConfigError(`${name} must be 1..65535 (0 only with ALLOW_EPHEMERAL_PORT=true, for tests)`);
+    return n;
+  }
+
+  /**
+   * An outbound base URL: `https:` only, since traffic between hosts must be encrypted; `http:` is
+   * accepted when `ALLOW_INSECURE_URLS=true`, the exception a local install sets. Returned trimmed,
+   * without a trailing slash; unset returns `''`.
+   * @param {string} name
+   */
+  url(name) {
+    const raw = this.optional(name);
+    if (raw === '') return '';
+    /** @type {URL} */
+    let u;
+    try { u = new URL(raw); } catch { throw new ConfigError(`${name} must be an absolute URL, got "${raw}"`); }
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && this.boolean('ALLOW_INSECURE_URLS', false))) {
+      throw new ConfigError(`${name} must use https (http only with ALLOW_INSECURE_URLS=true, for a local install), got "${raw}"`);
+    }
+    if (u.username || u.password) throw new ConfigError(`${name} must not carry credentials`);
+    return raw.replace(/\/+$/, '');
   }
 
   /**

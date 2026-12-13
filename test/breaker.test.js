@@ -229,7 +229,7 @@ async function buildApi(origins, envOverrides = {}) {
       { id: 'bads', pathPrefix: '/bads/', upstreams: [origins.err400] },
     ],
   };
-  const routes = RouteTable.parse(doc, {});
+  const routes = RouteTable.parse(doc, routesEnv);
   const config = testConfig({ METRICS_TOKEN: 'm'.repeat(40), ...envOverrides });
   const api = new GatewayApi({ config, routes, jwt: null, logger: silentLog });
   const app = await api.build();
@@ -263,7 +263,7 @@ test('failure classification: connect failure and timeout both open the breaker'
   const slowSite = createServer((_req, res) => setTimeout(() => res.writeHead(200).end('late'), 500));
   await listen(slowSite);
   doc.routes[1].upstreams = [origin(slowSite)];
-  const routes = RouteTable.parse(doc, {});
+  const routes = RouteTable.parse(doc, routesEnv);
   const api = new GatewayApi({ config: testConfig({ UPSTREAM_BREAKER_THRESHOLD: '1' }), routes, jwt: null, logger: silentLog });
   const app = await api.build();
   await app.ready();
@@ -287,7 +287,7 @@ test('telemetry: access log carries upstreamMs; /metrics exposes upstream latenc
       { id: 'errs', pathPrefix: '/errs/', upstreams: [origin(err500)] },
     ],
   };
-  const routes = RouteTable.parse(doc, {});
+  const routes = RouteTable.parse(doc, routesEnv);
   const config = testConfig({ METRICS_TOKEN: 'm'.repeat(40), UPSTREAM_BREAKER_THRESHOLD: '1' });
   const api = new GatewayApi({ config, routes, jwt: null, logger: log });
   const app = await api.build();
@@ -357,7 +357,7 @@ test('active health checks: a dead upstream is skipped before any request hits i
   });
   const primary = createServer((req, res) => res.writeHead(200, { 'content-type': 'text/plain' }).end('primary'));
   await listen(flaky); await listen(primary);
-  const routes = RouteTable.parse({ routes: [{ id: 'svc', pathPrefix: '/svc/', upstreams: [origin(flaky), origin(primary)], healthPath: '/health' }] }, {});
+  const routes = RouteTable.parse({ routes: [{ id: 'svc', pathPrefix: '/svc/', upstreams: [origin(flaky), origin(primary)], healthPath: '/health' }] }, routesEnv);
   const api = new GatewayApi({ config: testConfig({ UPSTREAM_HEALTH_INTERVAL_MS: '0' }), routes, jwt: null, logger: silentLog });
   const app = await api.build();
   await app.ready();

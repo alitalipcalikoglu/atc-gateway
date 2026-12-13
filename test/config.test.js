@@ -152,3 +152,16 @@ test('UpstreamPool: a health result while a probe is in flight does not decide t
   pool.succeed(u, /** @type {any} */ (probe).attempt);
   assert.equal(u.state, 'closed');
 });
+
+test('contract: outbound URLs are https unless ALLOW_INSECURE_URLS=true (service URLs, upstreams, JWKS); PORT 0 only for tests', () => {
+  const strict = { ALLOW_INSECURE_URLS: '' };
+  assert.throws(() => testConfig({ ...strict, RATELIMIT_URL: 'http://ratelimit:3012', RATELIMIT_API_KEY: 'r'.repeat(40) }), (e) => e instanceof ConfigError && /ALLOW_INSECURE_URLS/.test(e.message));
+  assert.equal(testConfig({ ...strict, RATELIMIT_URL: 'https://ratelimit:3012/', RATELIMIT_API_KEY: 'r'.repeat(40) }).ratelimit?.url, 'https://ratelimit:3012');
+  const env = { ...routesEnv, ALLOW_INSECURE_URLS: '' };
+  assert.throws(() => RouteTable.parse(routesDoc({ api: 'http://10.0.0.5:3003' }), env), /upstreams\[0\] must use https/);
+  const doc = routesDoc({ api: 'https://api.internal:3003', files: 'https://files.internal:3003', auth: 'https://auth.internal:3002' });
+  assert.throws(() => RouteTable.parse(doc, env), /jwt\.jwksUrl must use https/, 'the JWKS URL is outbound too');
+  doc.jwt.jwksUrl = 'https://auth.internal:3002/.well-known/jwks.json';
+  assert.equal(RouteTable.parse(doc, env).routes.length, 4);
+  assert.throws(() => testConfig({ PORT: '0' }), /ALLOW_EPHEMERAL_PORT/);
+});

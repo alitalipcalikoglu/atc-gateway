@@ -43,7 +43,9 @@ checks (`src/http/gateway-api.js`).
 
 `GET /ready`: for every route, probes one upstream's `healthPath` (default `/health`) with a 2 s
 timeout; `200` only if every route has at least one healthy upstream, `503` with per-route detail
-otherwise. Cached 15 s (`GatewayApi.READY_CACHE_MS`). Read-only: no side effects, no state mutated.
+otherwise. The detail is `{ "<route id>": "<healthy>/<total>" }` counts only; no upstream address or
+error text leaves the process, since the route needs no credentials. Cached 15 s
+(`GatewayApi.READY_CACHE_MS`). Read-only: no side effects, no state mutated.
 
 ## Graceful shutdown
 

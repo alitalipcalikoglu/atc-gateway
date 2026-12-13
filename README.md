@@ -60,7 +60,7 @@ npm run typecheck
 | `host` | Optional exact host (no port; an IPv6 literal keeps its brackets, `[::1]`). Lets one gateway front several domains. |
 | `pathPrefix` | `/api/media/` matches `/api/media` and `/api/media/...`; `/` matches everything. |
 | `stripPrefix` | Removed from the path before forwarding. Must be `pathPrefix` itself or end at a `/` boundary inside it (`/api/med` is refused for `/api/media/`). |
-| `upstreams` | One or more origins, `http://host:port`. Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. |
+| `upstreams` | One or more origins, `https://host:port` (`http://` only with `ALLOW_INSECURE_URLS=true`, the local-install exception). Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. |
 | `methods` | Allow-list; anything else gets `405`. |
 | `auth` | `none` (default) or `user`: a valid access token from the auth service is required. |
 | `injectApiKey` | Name of an environment variable whose value is sent upstream as `Authorization: Bearer …`. The client's `Authorization` header is dropped. |
@@ -85,6 +85,8 @@ npm run typecheck
 8. Body limit: declared `Content-Length` checked up front, streamed bytes counted during upload → `413`.
 9. Forward: hop-by-hop headers removed (including anything listed in `Connection`), client-supplied `X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `X-User-*`, `X-Geo-*`, `Via` dropped and replaced with the gateway's own values, `Host` set to the upstream. `X-Request-Id` and `traceparent` are attached: a client-supplied value for either is honoured only when `TRUST_PROXY=true` (and, for `traceparent`, well-formed); otherwise a fresh one is generated. Both are echoed back on the response. Response is streamed back with `Server`/`X-Powered-By` removed and `Via` appended.
 10. Connection failures, timeouts and upstream `5xx` responses all count against that upstream's circuit breaker (a client `4xx` never does) and retry once on another upstream for `GET`, `HEAD` and `OPTIONS` (never after the request body started). Otherwise `502 UPSTREAM_UNREACHABLE`. No response headers within the timeout → `504 UPSTREAM_TIMEOUT`. See "Circuit breaker" below.
+
+Errors the gateway answers itself are `{ "error": { "code", "message" } }`: `INVALID_PATH` (400); `UNAUTHORIZED` (no token or bad metrics token), `EXPIRED`, `INVALID` (401); `NOT_FOUND` (404); `METHOD_NOT_ALLOWED` (405); `TOO_LARGE` (413); `RATE_LIMITED`, `BLOCKED` (429); `UPSTREAM_UNREACHABLE`, `UPSTREAM_ERROR` (502); `AUTH_UNAVAILABLE`, `RATE_LIMIT_UNAVAILABLE`, `NO_UPSTREAM` (503); `UPSTREAM_TIMEOUT` (504). Everything else comes from the upstream unchanged. Full contract of the gateway's own endpoints: [openapi.yaml](openapi.yaml).
 
 Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Server: <SERVER_NAME>` and, with TLS, `Strict-Transport-Security`. Upstream-set values win.
 
@@ -132,6 +134,8 @@ See [.env.example](.env.example). Nothing is required except the environment var
 
 For the general upgrade procedure (pull, `npm ci`, backup, restart, confirm readiness), see
 `atc-stack/docs/UPGRADE.md`. This section covers gateway-specific concerns only.
+
+**1.34**: every outbound URL must be `https://`: the `upstreams` and `jwt.jwksUrl` of `routes.json` and the `RATELIMIT_URL`, `GEO_URL` and `AUDIT_URL` variables. An `http://` value fails startup validation unless `ALLOW_INSECURE_URLS=true` is set, which is what a local install (`atc-stack`) does; a production gateway in front of services on other hosts terminates TLS at those services or at a proxy in front of them.
 
 **Stage 9**: any existing `routes.json` with a `policy` block that doesn't already set `failOpen`
 now fails startup validation (`<route>.policy.failOpen is required when policy is set`) — there is

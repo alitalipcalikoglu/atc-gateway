@@ -139,15 +139,18 @@ See [.env.example](.env.example). Nothing is required except the environment var
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `REQUEST_BUDGET_MS` | `150000` | Longest one proxied exchange may run, retries included. A route whose attempts × (`timeoutMs` + backoff) + `BODY_IDLE_TIMEOUT_MS` exceeds it is refused at startup and on reload (`route "…" may take … ms`). Attempts: `1 + retry.attempts` with a retry policy, otherwise one per upstream (the built-in retry of safe methods); backoff is 0, a retry goes out at once. 1000..900000. |
 | `BODY_IDLE_TIMEOUT_MS` | `30000` | Longest silence inside a request body (then `408 REQUEST_BODY_TIMEOUT`) or a response body (then the body is cut, `UPSTREAM_IDLE`). 100..600000. See [examples/body-idle-timeout.md](examples/body-idle-timeout.md). |
 | `DATA_DIR` | `./data` | Where `breakers.json` is kept; created when missing. In Docker `/data` (a volume). |
 
-Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `UPSTREAM_TIMEOUT_MS` + `BODY_IDLE_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 = 70 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 75 000 ms and must stay above it when you raise any of them. Route-level `timeoutMs` values above `UPSTREAM_TIMEOUT_MS` and `retry` attempts multiply the longest exchange and are not part of the derivation: raise `kill_timeout` by hand for such routes. See [docs/READINESS.md](docs/READINESS.md).
+Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `REQUEST_BUDGET_MS` + `AUDIT_DRAIN_MS` + 5 000 = 160 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 165 000 ms (Docker stop budget 165 s) and must stay above it when you raise either. Route `timeoutMs` and `retry` attempts cannot outgrow it: every route's budget is checked against `REQUEST_BUDGET_MS` on each load. See [docs/READINESS.md](docs/READINESS.md).
 
 ## Upgrading
 
 For the general upgrade procedure (pull, `npm ci`, backup, restart, confirm readiness), see
 `atc-stack/docs/UPGRADE.md`. This section covers gateway-specific concerns only.
+
+**1.42**: new `REQUEST_BUDGET_MS` (default 150 000). A `routes.json` with a route whose attempts × (`timeoutMs` + backoff) + `BODY_IDLE_TIMEOUT_MS` exceeds it now fails startup and reload; the force-exit timer is `REQUEST_BUDGET_MS` + `AUDIT_DRAIN_MS` + 5 000 (was `UPSTREAM_TIMEOUT_MS` + `BODY_IDLE_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000). PM2 `kill_timeout` is 165 000 ms (was 75 000) and the Docker stop budget 165 s.
 
 **1.39**: unknown keys anywhere in `routes.json` (not only in route objects) now fail startup, so check the file with a reload before upgrading. A response body's idle limit is now `BODY_IDLE_TIMEOUT_MS` (default 30 s) instead of the route `timeoutMs`. Breaker states persist in `DATA_DIR/breakers.json` and survive restarts and reloads. PM2 `kill_timeout` is 75 000 ms (was 45 000) and the Docker stop budget 75 s.
 

@@ -1,24 +1,59 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { AuditClient } from '../src/audit-client.js';
-import { Config } from '../src/config.js';
-import { silentLog, testConfig } from './helpers.js';
+import { Application } from '../src/application.js';
+import { Config, ConfigError } from '../src/config.js';
+import { RouteTable } from '../src/route-table.js';
+import { capturingLog, silentLog, testConfig } from './helpers.js';
 
 const ecosystem = createRequire(import.meta.url)('../ecosystem.config.cjs').apps[0];
 
-test('shutdown: forceExitMs is derived from the upstream timeout, the body idle timeout and the audit drain budget; PM2 and Docker budgets exceed it', () => {
+test('shutdown: forceExitMs is derived from the request budget and the audit drain budget; PM2 and Docker budgets exceed it', () => {
   const c = testConfig();
-  assert.equal(c.forceExitMs, c.upstreamTimeoutMs + c.bodyIdleTimeoutMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS);
-  assert.equal(c.forceExitMs, 70_000, 'the default budget the ecosystem comment and READINESS state');
-  assert.equal(testConfig({ UPSTREAM_TIMEOUT_MS: '60000', BODY_IDLE_TIMEOUT_MS: '10000', AUDIT_DRAIN_MS: '20000' }).forceExitMs, 95_000, 'regression: a fixed 40 s budget broke as soon as UPSTREAM_TIMEOUT_MS exceeded 35 s');
+  assert.equal(c.forceExitMs, c.requestBudgetMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS);
+  assert.equal(c.forceExitMs, 160_000, 'the default budget the ecosystem comment and READINESS state');
+  assert.equal(testConfig({ REQUEST_BUDGET_MS: '60000', AUDIT_DRAIN_MS: '20000' }).forceExitMs, 85_000);
   assert.ok(ecosystem.kill_timeout > c.forceExitMs, `kill_timeout ${ecosystem.kill_timeout} must exceed forceExitMs ${c.forceExitMs}`);
   assert.equal(ecosystem.wait_ready, true);
   const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
   assert.match(dockerfile, /^HEALTHCHECK /m);
   assert.match(dockerfile, /^STOPSIGNAL SIGTERM$/m);
   assert.match(dockerfile, new RegExp(`stop -t ${Math.ceil(ecosystem.kill_timeout / 1000)}`), 'the Dockerfile names the same stop budget as PM2');
+});
+
+test('regression: a route budget covers attempts × (timeout + backoff) + body idle; a route above REQUEST_BUDGET_MS is refused at startup and on reload', async () => {
+  const fixture = fileURLToPath(new URL('./fixtures/routes-over-budget.json', import.meta.url));
+  const routes = RouteTable.load(fixture);
+  const c = testConfig();
+  const byId = (/** @type {string} */ id) => /** @type {import('../src/types.js').Route} */ (routes.routes.find((r) => r.id === id));
+  const o = { defaultTimeoutMs: c.upstreamTimeoutMs, bodyIdleTimeoutMs: c.bodyIdleTimeoutMs };
+  assert.equal(RouteTable.budgetMs(byId('fits'), o), 120_000 + 30_000, 'one upstream, no policy: one attempt');
+  assert.equal(RouteTable.budgetMs(byId('slow-retry'), o), 4 * (40_000 + RouteTable.RETRY_BACKOFF_MS) + 30_000, 'retry policy: 1 + attempts');
+  const builtIn = { ...byId('fits'), id: 'built-in', timeoutMs: null, upstreams: ['https://a.example', 'https://b.example', 'https://c.example'] };
+  assert.equal(RouteTable.budgetMs(builtIn, o), 3 * c.upstreamTimeoutMs + 30_000, 'no policy: the built-in retry may try every upstream');
+  assert.throws(() => new Application(testConfig({ ROUTES_FILE: fixture }), routes), (err) => err instanceof ConfigError && /route "slow-retry" may take 190000 ms .* above REQUEST_BUDGET_MS 150000/.test(err.message));
+  const roomy = new Application(testConfig({ ROUTES_FILE: fixture, REQUEST_BUDGET_MS: '190000' }), routes);
+  assert.equal(roomy.config.forceExitMs, 200_000, 'the force-exit timer follows the raised budget');
+  roomy.api.destroy();
+
+  // A live reload to a file with such a route keeps the previous table.
+  const dir = mkdtempSync(join(tmpdir(), 'gw-budget-'));
+  try {
+    const file = join(dir, 'routes.json');
+    writeFileSync(file, JSON.stringify({ routes: [JSON.parse(readFileSync(fixture, 'utf8')).routes[0]] }));
+    const app = new Application(testConfig({ ROUTES_FILE: file }), RouteTable.load(file));
+    copyFileSync(fixture, file);
+    const { log, calls } = capturingLog();
+    await app.reload(log);
+    assert.match(String(/** @type {any} */ (calls.find((x) => x.level === 'error')?.args[0])?.err), /route "slow-retry" may take/);
+    assert.deepEqual(app.routes.routes.map((r) => r.id), ['fits'], 'previous table kept');
+    app.api.destroy();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('AuditClient: drain retries within its budget, close makes one request per batch without backoff, a 3xx is dropped', async () => {

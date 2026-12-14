@@ -1,0 +1,6 @@
+{
+  "routes": [
+    { "id": "fits", "pathPrefix": "/fits/", "upstreams": ["https://a.example"], "timeoutMs": 120000 },
+    { "id": "slow-retry", "pathPrefix": "/slow/", "upstreams": ["https://a.example", "https://b.example"], "timeoutMs": 40000, "retry": { "attempts": 3 } }
+  ]
+}

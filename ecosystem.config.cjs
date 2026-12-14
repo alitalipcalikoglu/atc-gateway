@@ -20,10 +20,10 @@ module.exports = {
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
       // SIGTERM → finish in-flight proxied requests → audit drain → close. Must exceed the service's own force-exit
-      // (Config.forceExitMs = UPSTREAM_TIMEOUT_MS + BODY_IDLE_TIMEOUT_MS + AUDIT_DRAIN_MS + 5000 margin
-      //  = 30 000 + 30 000 + 5 000 + 5 000 = 70 000 ms
-      // with the default .env); raise it when you raise those.
-      kill_timeout: 75000,
+      // (Config.forceExitMs = REQUEST_BUDGET_MS + AUDIT_DRAIN_MS + 5000 margin = 150 000 + 5 000 + 5 000 = 160 000 ms
+      // with the default .env). Every route's attempts × (timeoutMs + backoff) + BODY_IDLE_TIMEOUT_MS must fit
+      // REQUEST_BUDGET_MS or routes.json is refused; raise kill_timeout when you raise REQUEST_BUDGET_MS or AUDIT_DRAIN_MS.
+      kill_timeout: 165000,
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

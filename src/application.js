@@ -51,14 +51,15 @@ export class Application {
 
   /**
    * Shared between startup and every SIGHUP reload, so a routes.json that newly needs an
-   * integration is refused exactly the same way whether it's the first load or a live reload.
+   * integration, or has a route that would outlast the shutdown budget, is refused exactly the same
+   * way whether it's the first load or a live reload.
    * @param {Config} config
    * @param {RouteTable} routes
    * @param {RateLimitClient|null} policies
    * @param {GeoClient|null} geo
    */
   static #checkIntegrations(config, routes, policies, geo) {
-    void config;
+    routes.assertBudget({ defaultTimeoutMs: config.upstreamTimeoutMs, bodyIdleTimeoutMs: config.bodyIdleTimeoutMs, requestBudgetMs: config.requestBudgetMs });
     if (!policies && routes.routes.some((r) => r.policy)) throw new ConfigError('routes with a policy need RATELIMIT_URL and RATELIMIT_API_KEY');
     if (!geo && routes.routes.some((r) => r.geo)) throw new ConfigError('routes with geo: true need GEO_URL and GEO_API_KEY');
   }
@@ -102,8 +103,8 @@ export class Application {
     this.shuttingDown = true;
     const log = /** @type {import('./types.js').Logger} */ (this.app?.log ?? console);
     log.info({ reason }, 'shutting down');
-    // Order and budget: app.close() closes open WebSockets and finishes proxied requests (first byte within
-    // UPSTREAM_TIMEOUT_MS, then bodies cut after BODY_IDLE_TIMEOUT_MS of silence), the health checks stop and
+    // Order and budget: app.close() closes open WebSockets and finishes proxied requests (every route fits
+    // REQUEST_BUDGET_MS: attempts × timeout, then bodies cut after BODY_IDLE_TIMEOUT_MS of silence), the health checks stop and
     // the breaker states are written, the audit drain keeps delivering refusals for AUDIT_DRAIN_MS, close()
     // makes one last attempt; forceExitMs is derived in Config, kill_timeout exceeds it.
     const forceExit = setTimeout(() => {

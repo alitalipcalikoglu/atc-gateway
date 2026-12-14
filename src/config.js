@@ -31,6 +31,7 @@ export class Config {
     this.audit = v.audit;
     this.auditDrainMs = v.auditDrainMs;
     this.bodyIdleTimeoutMs = v.bodyIdleTimeoutMs;
+    this.requestBudgetMs = v.requestBudgetMs;
     this.dataDir = v.dataDir;
     Object.freeze(this);
   }
@@ -50,12 +51,12 @@ export class Config {
   static SHUTDOWN_MARGIN_MS = 5_000;
 
   /**
-   * Force-exit budget of a graceful shutdown: the longest wait for an upstream's first byte
-   * (`UPSTREAM_TIMEOUT_MS`), plus the longest silence a body transfer may keep the exchange open
-   * (`BODY_IDLE_TIMEOUT_MS`), plus the audit drain budget, plus a margin for the close calls. PM2's
-   * `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   * Force-exit budget of a graceful shutdown: the longest a proxied exchange may run
+   * (`REQUEST_BUDGET_MS`; every route's attempts × (timeout + backoff) + `BODY_IDLE_TIMEOUT_MS` must
+   * fit, checked on every routes load), plus the audit drain budget, plus a margin for the close
+   * calls. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
    */
-  get forceExitMs() { return this.upstreamTimeoutMs + this.bodyIdleTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
+  get forceExitMs() { return this.requestBudgetMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   static fromEnv(env = process.env) {
     const r = new EnvReader(env);
@@ -93,6 +94,9 @@ export class Config {
       // A request body (client) or response body (upstream) that sends no byte for this long is cut:
       // 408 REQUEST_BODY_TIMEOUT before the upstream answered, UPSTREAM_IDLE once it did.
       bodyIdleTimeoutMs: r.integer('BODY_IDLE_TIMEOUT_MS', 30_000, { min: 100, max: 600_000 }),
+      // The longest one proxied exchange may run, retries included; routes that could exceed it are refused.
+      // The default fits a 120 s upload route with one upstream and the default body idle limit.
+      requestBudgetMs: r.integer('REQUEST_BUDGET_MS', 150_000, { min: 1_000, max: 900_000 }),
       // Where runtime state is kept (breakers.json). Created at startup when missing.
       dataDir: r.optional('DATA_DIR') || './data',
       serverName,

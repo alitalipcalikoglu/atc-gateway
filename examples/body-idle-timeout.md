@@ -30,4 +30,4 @@ The upstream sent `200` and its headers, then stalls. After `BODY_IDLE_TIMEOUT_M
 ## Pitfalls
 
 - Long-polling or server-sent events that stay silent longer than the limit are cut; send a heartbeat more often than `BODY_IDLE_TIMEOUT_MS`.
-- The value is part of the shutdown budget: `forceExitMs = UPSTREAM_TIMEOUT_MS + BODY_IDLE_TIMEOUT_MS + AUDIT_DRAIN_MS + 5000`; keep PM2 `kill_timeout` above it.
+- The value is part of every route's budget (attempts × (`timeoutMs` + backoff) + `BODY_IDLE_TIMEOUT_MS`), which must fit `REQUEST_BUDGET_MS`; raising it can make a routes file fail to load. `forceExitMs = REQUEST_BUDGET_MS + AUDIT_DRAIN_MS + 5000`; keep PM2 `kill_timeout` above it.

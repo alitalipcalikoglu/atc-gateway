@@ -60,16 +60,17 @@ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered refusal events with
 buffer is empty or the budget is spent) → `auditClient.close()` (one last request per pending batch,
 no backoff; what still fails is lost and logged once) → destroy the upstream connection-pool
 keep-alive agents (`api.destroy()`) → exit 0. The force-exit timer is derived, not fixed:
-`Config.forceExitMs` = `UPSTREAM_TIMEOUT_MS` (30 000) + `BODY_IDLE_TIMEOUT_MS` (30 000) + `AUDIT_DRAIN_MS`
-(5 000) + 5 000 margin = 70 000 ms by default (`src/application.js`): an in-flight exchange may wait
-up to `UPSTREAM_TIMEOUT_MS` for its first byte and then keep the connection open while its body keeps
-moving, cut after `BODY_IDLE_TIMEOUT_MS` of silence. `unhandledRejection` runs the same shutdown and
-exits 1; `uncaughtException` exits immediately (no drain). PM2 `kill_timeout` is 75 000 ms (was 45 000
-before 1.39, which broke as soon as `UPSTREAM_TIMEOUT_MS` exceeded 35 s) and must stay above the
-force-exit timer; the Dockerfile names the same 75 s stop budget; `test/shutdown.test.js` checks the
-default and raise all of them together. Not part of the derivation (configured per route in
-`routes.json`, not in the environment): a route `timeoutMs` above `UPSTREAM_TIMEOUT_MS` and `retry`
-attempts, each of which may wait its own first-byte timeout; raise `kill_timeout` by hand for those.
+`Config.forceExitMs` = `REQUEST_BUDGET_MS` (150 000) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin =
+160 000 ms by default (`src/config.js`). `REQUEST_BUDGET_MS` is the longest one proxied exchange may
+run, and every route is held to it on each load (startup and SIGHUP): a route's budget is attempts ×
+(`timeoutMs` or `UPSTREAM_TIMEOUT_MS`, + retry backoff, which is 0) + `BODY_IDLE_TIMEOUT_MS`, with
+attempts = `1 + retry.attempts` under a retry policy and one per upstream otherwise (the built-in
+retry of safe methods). A route above the budget fails the load with its numbers in the message, so
+a slow route or a retry policy can no longer outlast the force-exit timer. `unhandledRejection` runs
+the same shutdown and exits 1; `uncaughtException` exits immediately (no drain). PM2 `kill_timeout`
+is 165 000 ms (75 000 before 1.42) and must stay above the force-exit timer; the Dockerfile names the
+same 165 s stop budget; `test/shutdown.test.js` checks the default and a route fixture
+(`test/fixtures/routes-over-budget.json`). Raise `REQUEST_BUDGET_MS` and `kill_timeout` together.
 
 ## Resource limits
 

@@ -32,5 +32,5 @@ gateway_retry_budget_exhausted_total{route="catalog"} 1
 ## Pitfalls
 
 - `504` covers both an upstream answering `504` and the gateway's own first-byte timeout; `connect` covers refused, reset or unreachable connections.
-- Each attempt waits its own `timeoutMs`; three attempts can hold a request three or four times as long. Raise PM2 `kill_timeout` by hand for such routes.
+- Each attempt waits its own `timeoutMs`, so the route's budget is `(1 + attempts) × (timeoutMs + backoff) + BODY_IDLE_TIMEOUT_MS` (backoff is 0: a retry goes out at once). Above `REQUEST_BUDGET_MS` (default 150 000) the routes file is refused at startup and on reload, for example `route "orders" may take 190000 ms (4 attempt(s) × 40000 ms timeout + 30000 ms BODY_IDLE_TIMEOUT_MS), above REQUEST_BUDGET_MS 150000`. Lower `timeoutMs` or `attempts`, or raise `REQUEST_BUDGET_MS` together with PM2 `kill_timeout`.
 - Every retried failure still counts against that upstream's circuit breaker.

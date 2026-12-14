@@ -24,6 +24,8 @@ export class RouteTable {
   static TLS_FIELDS = new Set(['ca', 'cert', 'key', 'servername', 'rejectUnauthorized']);
   static RETRY_ON = new Set([502, 503, 504, 'connect']);
   static MAX_RETRY_ATTEMPTS = 3;
+  /** Pause before a retry. The proxy sends a retry at once (to the next upstream), so it is 0; it stays in the budget formula. */
+  static RETRY_BACKOFF_MS = 0;
 
   /**
    * @param {Route[]} routes
@@ -33,6 +35,35 @@ export class RouteTable {
     this.routes = [...routes].sort((a, b) => b.pathPrefix.length - a.pathPrefix.length || Number(b.host !== null) - Number(a.host !== null));
     this.jwt = jwt;
     if (this.routes.some((r) => r.auth === 'user') && !jwt) throw new ConfigError('routes with auth "user" need a top-level "jwt" section');
+  }
+
+  /**
+   * The longest one exchange on a route can keep the process busy: every attempt may wait its own
+   * first-byte timeout plus the retry backoff, then the body may keep the exchange open until it is
+   * silent for `BODY_IDLE_TIMEOUT_MS`. Attempts are `1 + retry.attempts` with a retry policy;
+   * without one a safe method moves on to every other upstream (the built-in retry), so one per
+   * upstream.
+   * @param {Route} route
+   * @param {{ defaultTimeoutMs: number, bodyIdleTimeoutMs: number }} o
+   */
+  static budgetMs(route, { defaultTimeoutMs, bodyIdleTimeoutMs }) {
+    const attempts = route.retry ? 1 + route.retry.attempts : route.upstreams.length;
+    return attempts * ((route.timeoutMs ?? defaultTimeoutMs) + RouteTable.RETRY_BACKOFF_MS) + bodyIdleTimeoutMs;
+  }
+
+  /**
+   * Refuse a table with a route whose {@link RouteTable.budgetMs} exceeds the process request
+   * budget (`REQUEST_BUDGET_MS`): a shutdown would cut such an exchange at the force-exit timer.
+   * @param {{ defaultTimeoutMs: number, bodyIdleTimeoutMs: number, requestBudgetMs: number }} o
+   */
+  assertBudget({ defaultTimeoutMs, bodyIdleTimeoutMs, requestBudgetMs }) {
+    for (const route of this.routes) {
+      const budget = RouteTable.budgetMs(route, { defaultTimeoutMs, bodyIdleTimeoutMs });
+      if (budget > requestBudgetMs) {
+        const attempts = route.retry ? 1 + route.retry.attempts : route.upstreams.length;
+        throw new ConfigError(`route "${route.id}" may take ${budget} ms (${attempts} attempt(s) × ${route.timeoutMs ?? defaultTimeoutMs} ms timeout + ${bodyIdleTimeoutMs} ms BODY_IDLE_TIMEOUT_MS), above REQUEST_BUDGET_MS ${requestBudgetMs}: lower its timeoutMs or retry.attempts, or raise REQUEST_BUDGET_MS and PM2 kill_timeout`);
+      }
+    }
   }
 
   /**

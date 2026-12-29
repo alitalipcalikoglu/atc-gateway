@@ -56,7 +56,7 @@ test('regression: a route budget covers attempts × (timeout + backoff) + body i
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('AuditClient: drain retries within its budget, close makes one request per batch without backoff, a 3xx is dropped', async () => {
+test('AuditClient: drain retries within its budget, close makes one request per batch without backoff, a 3xx keeps the event', async () => {
   let calls = 0;
   /** @type {number[]} */ const slept = [];
   const mk = (/** @type {(n: number) => Response} */ answer) => new AuditClient({ target: { url: 'http://audit', apiKey: 'a'.repeat(40) }, batchSize: 2, logger: silentLog, sleep: async (ms) => { slept.push(ms); }, fetchImpl: /** @type {typeof fetch} */ (async () => answer(++calls)) });
@@ -77,5 +77,5 @@ test('AuditClient: drain retries within its budget, close makes one request per 
   const moved = mk(() => new Response('', { status: 301 }));
   moved.record({ action: 'x' });
   await moved.flush();
-  assert.deepEqual([calls, moved.stats.dropped, moved.pendingCount()], [1, 1, 0], 'a redirect is a misconfigured target, dropped like a 4xx');
+  assert.deepEqual([calls, moved.stats.dropped, moved.pendingCount()], [1, 0, 1], 'a redirect is a misconfigured target: the event waits');
 });

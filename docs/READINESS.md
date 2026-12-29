@@ -57,7 +57,7 @@ SIGTERM/SIGINT → `app.close()` (a `preClose` hook first refuses new WebSocket 
 every open tunnel, then Fastify waits for in-flight proxied requests) → stop the health checks and
 write pending breaker states (`BreakerStore.flush()`) → `auditClient.drain({
 timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered refusal events with backoff until the
-buffer is empty or the budget is spent) → `auditClient.close()` (one last request per pending batch,
+buffer is empty, the budget is spent or the audit service refuses the key) → `auditClient.close()` (one last request per pending batch,
 no backoff; what still fails is lost and logged once) → destroy the upstream connection-pool
 keep-alive agents (`api.destroy()`) → exit 0. The force-exit timer is derived, not fixed:
 `Config.forceExitMs` = `REQUEST_BUDGET_MS` (150 000) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin =
@@ -107,6 +107,11 @@ lasts (retries per minute ≤ ⌈requests × `budgetPercent` / 100⌉). With few
 the same upstreams are tried again. Every retried failure still counts against that upstream's
 breaker. Metrics: `gateway_retries_total{route,reason}`, `gateway_retry_budget_exhausted_total{route}`.
 
+Audit forwarding (`src/audit-client.js`, off the request path) tries a batch up to 4 times with backoff
+(1 s, 2 s, 4 s) on 408, 425, 429, 5xx, timeouts and connection errors, then keeps it for the next 2 s
+tick. An event the audit service finds invalid (400, 413, 422) is isolated by halving the batch and
+dropped alone. A 401, 403, 404 or redirect keeps every event and pauses the timer (5 s doubling to 5 min).
+
 ## Idempotency
 
 The gateway itself performs no idempotent-vs-not distinction beyond the retry rule above; it has no
@@ -133,6 +138,9 @@ Redeploy `routes.json` and restart. No data recovery needed.
 1.39 adds `gateway_retries_total{route,reason}`, `gateway_retry_budget_exhausted_total{route}`,
 `gateway_route_inflight{route}` (gauge, exchanges plus open WebSockets), `gateway_ws_connections{route}`
 (gauge) and `gateway_ws_connections_total{route}`.
+`audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and
+`audit_forward_refused_status` (the status with which the audit service refuses the gateway, 0 = none)
+cover audit forwarding.
 Stage 9 adds `gateway_upstream_latency_ms` histogram (per route only — the time spent talking to
 the upstream, never labeled by raw URL, IP, user or request id, so cardinality stays bounded by the
 route count), and `gateway_upstream_breaker_state`/`gateway_upstream_breaker_failures` gauges plus
@@ -199,6 +207,8 @@ local `rateLimit` on a route is not a hard multi-instance ceiling.
   see below) decides — `true` lets the request through and increments
   `gateway_dependency_errors_total`; `false` answers `503 RATE_LIMIT_UNAVAILABLE`. `geo: true`
   routes always fail open (empty `X-Geo-*` headers), there is no fail-closed option for geo.
+- audit unreachable or refusing the key: refusal events wait in memory (5 000 at most, then the oldest is
+  dropped and counted); requests are unaffected.
 - Process killed without SIGTERM (SIGKILL, OOM): in-flight requests are dropped mid-response;
   `breakers.json` is replaced atomically, so it holds either the previous or the latest states,
   never a torn file (at most the last second of transitions is lost).

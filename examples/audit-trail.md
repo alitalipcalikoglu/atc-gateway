@@ -27,5 +27,5 @@ atc-audit raises `ops.audit.denied_spike` when one source (here `atc-gateway`) s
 
 Pitfalls:
 - Events are buffered in memory and sent in batches; a crash loses the last seconds of them. The access log has every refusal.
-- The gateway needs the audit key before it can report; a wrong key shows as `audit_forward_events_total{result="dropped"}` on `/metrics`.
+- The gateway needs the audit key before it can report; a wrong key or URL shows as `audit_forward_refused_status 401` (403, 404, 302) on `/metrics`, and the events wait in the buffer (at most 5 000, the oldest goes first) until it is fixed. Changing `AUDIT_API_KEY` needs a restart, which loses what is buffered; restoring the key on the audit side does not.
 - Requests for a path no route matches (404) are not denials and are not recorded.

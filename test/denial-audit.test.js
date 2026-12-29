@@ -13,7 +13,7 @@ function fakeAudit(/** @type {{ status?: number }} */ o = {}) {
   /** @type {string[]} */ const auths = [];
   const fetchImpl = /** @type {typeof fetch} */ (async (_url, init) => {
     auths.push(String(/** @type {any} */ (init?.headers).authorization));
-    if (o.status) return new Response('x', { status: o.status });
+    if (o.status) return Response.json({ error: { code: 'VALIDATION_FAILED', message: 'bad' } }, { status: o.status });
     events.push(...JSON.parse(String(init?.body)).events);
     return new Response('{}', { status: 202 });
   });
@@ -28,7 +28,7 @@ test('config: AUDIT_URL and AUDIT_API_KEY come together; sampling window default
   assert.throws(() => testConfig({ AUDIT_URL: 'http://audit' }), /set together/);
 });
 
-test('AuditClient: batches go to /v1/events/batch with the key, a rejected batch is dropped, an outage keeps the events', async () => {
+test('AuditClient: batches go to /v1/events/batch with the key, an event the service finds invalid is dropped, an outage keeps the events', async () => {
   const a = fakeAudit();
   a.client.record({ action: 'x.y', outcome: 'denied' });
   a.client.record({ action: 'x.z' });

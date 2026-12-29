@@ -127,7 +127,7 @@ These paths are reserved and never forwarded.
 
 ## Audit trail
 
-With `AUDIT_URL` and `AUDIT_API_KEY` set, the edge records what it refuses and what it reloads: `atc-gateway.request.denied` (outcome `denied`; meta `reason` = `unauthorized`, `rate_limited`, `policy_limited`, `blocked` or `too_large`, plus `status` and `suppressed`) and `atc-gateway.routes.reload` (`success` or `failure`). Refusals are sampled per route, reason and client IP (`AUDIT_SAMPLE_SEC`, default 10); the access log and `/metrics` still count every one. See [examples/audit-trail.md](examples/audit-trail.md).
+With `AUDIT_URL` and `AUDIT_API_KEY` set, the edge records what it refuses and what it reloads: `atc-gateway.request.denied` (outcome `denied`; meta `reason` = `unauthorized`, `rate_limited`, `policy_limited`, `blocked` or `too_large`, plus `status` and `suppressed`) and `atc-gateway.routes.reload` (`success` or `failure`). Refusals are sampled per route, reason and client IP (`AUDIT_SAMPLE_SEC`, default 10); the access log and `/metrics` still count every one. Events wait in memory (at most 5 000) while the audit service is down or refuses the key; only an event it finds invalid is dropped, alone. `/metrics` has `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}`, `audit_forward_pending` and `audit_forward_refused_status` (the HTTP status with which the audit service currently refuses the gateway, for example 401 for a wrong key; 0 = none): alert on a rising `dropped`, a `pending` that does not drain or a non-zero `refused_status`. See [examples/audit-trail.md](examples/audit-trail.md).
 
 ## Examples
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { Config, ConfigError } from '../src/config.js';
 import { RateLimiter } from '../src/rate-limiter.js';
@@ -18,11 +19,14 @@ test('Config defaults and validation', () => {
   }
 });
 
-test('TRUST_PROXY_HOPS is a hop count from 0 to 10; a leftover TRUST_PROXY stops the start and names it', () => {
-  assert.equal(testConfig().trustProxyHops, 0);
-  assert.equal(testConfig({ TRUST_PROXY_HOPS: '2' }).trustProxyHops, 2);
-  for (const bad of ['-1', '11', 'true', '1.5']) assert.throws(() => testConfig({ TRUST_PROXY_HOPS: bad }), (e) => e instanceof ConfigError && /TRUST_PROXY_HOPS/.test(e.message), bad);
-  for (const old of ['true', 'false', '1']) assert.throws(() => testConfig({ TRUST_PROXY: old, TRUST_PROXY_HOPS: '1' }), (e) => e instanceof ConfigError && /TRUST_PROXY_HOPS/.test(e.message), old);
+test('TRUSTED_PROXIES lists addresses and ranges; an unusable entry or a leftover TRUST_PROXY(_HOPS) stops the start and names it', () => {
+  const { lists } = JSON.parse(readFileSync(new URL('./fixtures/proxy-cases.json', import.meta.url), 'utf8'));
+  assert.deepEqual(testConfig().trustedProxies, []);
+  for (const [given, canonical] of lists.valid) assert.deepEqual(testConfig({ TRUSTED_PROXIES: given.join(' , ') }).trustedProxies, canonical);
+  for (const bad of lists.invalid) assert.throws(() => testConfig({ TRUSTED_PROXIES: `127.0.0.1,${bad}` }), (e) => e instanceof ConfigError && e.message.startsWith('TRUSTED_PROXIES: '), bad);
+  for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '1'], ['TRUST_PROXY_HOPS', '0']]) {
+    assert.throws(() => testConfig({ [name]: value, TRUSTED_PROXIES: '127.0.0.1' }), (e) => e instanceof ConfigError && e.message.startsWith(`${name} is no longer supported`) && /TRUSTED_PROXIES/.test(e.message));
+  }
 });
 
 test('RouteTable parses, resolves secrets, orders by specificity and matches', () => {

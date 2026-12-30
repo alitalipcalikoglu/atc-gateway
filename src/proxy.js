@@ -78,9 +78,9 @@ export class Proxy {
     }
     const proto = request.protocol;
     out.host = upstream.url.host;
-    // The entries our own proxies appended plus the hop we saw (client first), so an upstream finds the
-    // client with TRUST_PROXY_HOPS = ours + 1; nothing a client wrote into the header is passed on.
-    out['x-forwarded-for'] = request.ips ? [...request.ips].reverse().join(', ') : request.ip;
+    // One entry, the client as this gateway determined it: an upstream lists the gateway in its own
+    // TRUSTED_PROXIES and nothing in front of it, and nothing a client wrote into the header is passed on.
+    out['x-forwarded-for'] = request.ip;
     out['x-forwarded-proto'] = proto;
     out['x-forwarded-host'] = request.hostname;
     out['x-real-ip'] = request.ip;
@@ -187,7 +187,7 @@ export class Proxy {
         }
         return { ...result, upstreamMs, retries };
       } catch (err) {
-        const e = /** @type {ProxyError & { responded?: boolean, bodyStarted?: boolean, retryStatus?: number }} */ (err);
+        const e = /** @type {ProxyError & { responded?: boolean, bodyStarted?: boolean, retryStatus?: number, clientStalled?: boolean }} */ (err);
         if (e instanceof ProxyError && e.retryStatus !== undefined) {
           // The upstream answered a retryable status and the policy has room: the answer was discarded unseen.
           hooks.onUpstreamError(upstream, new Error(`upstream responded ${e.retryStatus}`));
@@ -195,10 +195,16 @@ export class Proxy {
           spend(String(e.retryStatus));
           continue;
         }
-        if (e instanceof ProxyError && !Proxy.UPSTREAM_CODES.has(e.code)) throw e;
+        if (!(e instanceof ProxyError) || !Proxy.UPSTREAM_CODES.has(e.code)) {
+          // The client left, stalled or sent too much, or the request could not be built: that says
+          // nothing about the upstream, but a half-open probe has to be handed back.
+          pool.release(upstream, attempt, { onTransition });
+          throw e;
+        }
         hooks.onUpstreamError(upstream, e);
-        pool.fail(upstream, attempt, { onTransition });
-        const failure = e instanceof ProxyError ? e : new ProxyError(502, 'UPSTREAM_UNREACHABLE', 'upstream unreachable');
+        if (e.clientStalled) pool.release(upstream, attempt, { onTransition });
+        else pool.fail(upstream, attempt, { onTransition });
+        const failure = e;
         if (retrying && policy) {
           const trigger = failure.code === 'UPSTREAM_TIMEOUT' ? 504 : 'connect';
           if (policy.on.has(trigger) && !e.responded && budgetAllows()) { spend(String(trigger)); continue; }
@@ -273,19 +279,13 @@ export class Proxy {
         err.bodyStarted = bodyStarted;
         reject(err);
       };
-      const req = upstream.client.request({
-        protocol: upstream.url.protocol,
-        hostname: upstream.url.hostname,
-        port: upstream.url.port || (upstream.tls ? 443 : 80),
-        method: request.method,
-        path,
-        headers: this.requestHeaders(request, route, upstream, extraHeaders),
-        agent: upstream.agent,
-        setHost: false,
-      });
+      const req = upstream.request({ method: request.method, path, headers: this.requestHeaders(request, route, upstream, extraHeaders) });
       reply.raw.once('close', onClientGone);
       const timer = setTimeout(() => {
-        req.destroy(new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream did not respond within ${timeoutMs}ms`));
+        const err = /** @type {ProxyError & { clientStalled?: boolean }} */ (new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream did not respond within ${timeoutMs}ms`));
+        // Still uploading while the upstream takes everything it is given: the client used up the time.
+        err.clientStalled = hasBody && !body && !request.raw.complete && req.socket?.connecting === false && !req.writableNeedDrain;
+        req.destroy(err);
       }, timeoutMs);
       timer.unref();
 

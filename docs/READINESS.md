@@ -85,7 +85,9 @@ so a large upload does not sit in memory (`src/proxy.js`). `max_memory_restart` 
 from the upstream, once connected. `BODY_IDLE_TIMEOUT_MS` (default 30 000): the longest pause allowed
 inside a request body (`408 REQUEST_BODY_TIMEOUT`, the attempt settles) or a response body (the
 stream is destroyed and the exchange recorded as `504` with `aborted: "idle"`, code `UPSTREAM_IDLE`).
-A client that disconnects before or during the response settles the attempt at once (`499`). `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): TCP connect.
+A client that disconnects before or during the response settles the attempt at once (`499`). `UPSTREAM_CONNECT_TIMEOUT_MS` (default 5 000): until a new connection is
+usable, TCP connect plus the TLS handshake of an `https` upstream; past it the attempt fails as
+`502 UPSTREAM_UNREACHABLE` (retry trigger `connect`). It covers requests, WebSocket handshakes and health probes.
 `RATELIMIT_TIMEOUT_MS` / `GEO_TIMEOUT_MS` (default 300 each): the two optional dependency calls.
 JWKS fetch/cache timing is jose's own defaults (not configured here).
 
@@ -162,7 +164,7 @@ the full target vocabulary and what is still missing (`service`, `version`, `spa
 
 The only service that implements the `X-Request-Id` trust boundary and `traceparent` propagation
 described in [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md): both are honoured only when
-`TRUST_PROXY_HOPS` is above 0, generated fresh otherwise, and forwarded to whichever upstream handles the
+the socket peer is one of the `TRUSTED_PROXIES`, generated fresh otherwise, and forwarded to whichever upstream handles the
 request. Both are echoed back to the caller on the response.
 
 ## Security model
@@ -170,9 +172,11 @@ request. Both are echoed back to the caller on the response.
 No inbound API key (public edge). `Authorization` from the client is dropped whenever a route
 injects its own key or requires `auth: "user"`, so a service key or another user's token can never
 leak through. `X-User-*`, `X-Client-IP`, `X-Forwarded-*`, `X-Real-IP` and `X-Geo-*` sent by a client
-are always stripped and replaced with gateway-asserted values, regardless of `TRUST_PROXY_HOPS`. The client
-address behind proxies is the entry the outermost trusted one appended; what a client wrote before it is
-neither used nor forwarded. A request path is refused (`400 INVALID_PATH`) before matching when it could
+are always stripped and replaced with gateway-asserted values, regardless of `TRUSTED_PROXIES`. Forwarding
+headers count only when the socket peer is on that list (addresses and CIDR ranges, never resolved names);
+the client is the first address from the right that is not on it, and the only one forwarded. The list must
+name proxies only: a listed address can name any client. `src/proxy-chain.js` is a copy of atc-service-core's
+rules, held to them by one case table in both test suites, for HTTP and WebSocket handshakes alike. A request path is refused (`400 INVALID_PATH`) before matching when it could
 be resolved as another path (dot or empty segments, backslash, `#`, `;`, encoded control characters, malformed encoding, encoded slashes or
 unreserved characters), so the path matched is the path forwarded and a narrow route cannot be skipped by
 spelling (`RouteTable.pathProblem`). A variant of a narrower route's path in letter case or by a trailing
@@ -233,7 +237,11 @@ elapsed, exactly one probe request let through — every other concurrent select
 as unavailable, never as an ordinary healthy pick, until that probe settles). `now` is always
 caller-supplied (never `Date.now()` read internally by the state machine itself), so the whole
 transition table is exercised deterministically in tests without real timers. A probe success closes
-the breaker and resets its failure count; a probe failure re-opens it and restarts the cooldown. If
+the breaker and resets its failure count; a probe failure re-opens it and restarts the cooldown. Every
+attempt ends in exactly one of `succeed`, `fail` and `release`: the last is for a client that left, stalled
+or sent too much, which says nothing about the upstream, and puts a probe back to `open`, due at once. A
+timeout that passed while the client was still uploading and the upstream read everything it was given is
+released too, so slow uploads cannot open the breaker. If
 every upstream on a route is `open`, the pool still returns one deterministically (round-robin
 order) rather than manufacture a `503` — the pre-existing "no deadlock" guarantee — without that
 ride-along attempt ever claiming a second concurrent probe on the same upstream. A route with
@@ -268,7 +276,7 @@ harmless open+cooldown cycle — never a corrupted or stuck state.
 (the exact same checks as startup, including the new `failOpen`-required rule and the
 policy/geo-integration cross-check) and builds an entirely new `RouteTable` + set of `UpstreamPool`s
 before ever touching live state; only on full success does it atomically swap `GatewayApi`'s
-`routes`/`pools`/`routesRevision` fields in one synchronous assignment. A request already being
+`routes`/`pools`/`jwt`/`routesRevision` fields in one synchronous assignment. A request already being
 served captured its own `route`/`pool` reference before the swap and is completely unaffected —
 it finishes against the exact upstream it started with, socket never dropped. The outgoing pools'
 keep-alive agents are deliberately not force-destroyed on reload (that would kill in-flight sockets)
@@ -278,7 +286,8 @@ Circuit breaker states carry over a reload (1.39) by route id and upstream origi
 `breakers.json` uses at startup: an open breaker keeps its `openedAt` and the rest of its cooldown,
 one whose cooldown ran out or that was half-open comes back due for a probe (the next request claims
 it), a new route or upstream starts `closed`. PEM files of upstream `tls` blocks are read again, so a
-rotated CA or client certificate takes effect with the reload. `SIGHUP` requires OS-level signal
+rotated CA or client certificate takes effect with the reload. A changed `jwt` block gets a new verifier, an
+unchanged one keeps its cached signing keys. The `/ready` cache is dropped. `SIGHUP` requires OS-level signal
 privilege on the gateway process itself, never reachable from an HTTP client. A reload that fails validation changes nothing (old config keeps serving,
 `routesRevision` unchanged) and is logged as a structured error, never a crash. Overlapping `SIGHUP`s
 are serialized: one in flight coalesces a second into exactly one more pass, never two concurrent

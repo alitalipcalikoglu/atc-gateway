@@ -5,7 +5,7 @@
  * @property {number} port
  * @property {string} host
  * @property {string} logLevel
- * @property {number} trustProxyHops         Reverse proxies in front of the gateway (`TRUST_PROXY_HOPS`); 0 = none.
+ * @property {string[]} trustedProxies       Reverse proxies in front of the gateway (`TRUSTED_PROXIES`), canonical; [] = none.
  * @property {{ certPath: string, keyPath: string }|null} tls
  * @property {string} routesFile
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} ratelimit   Ratelimit service for route policies; null = off.
@@ -84,7 +84,6 @@
  * @typedef {object} EdgeRequest
  * @property {import('node:http').IncomingHttpHeaders} headers
  * @property {string} ip
- * @property {string[]} [ips]              Socket address first, client last; only with trusted proxies.
  * @property {string} protocol
  * @property {string} hostname
  * @property {string} id

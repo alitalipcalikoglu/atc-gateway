@@ -55,6 +55,7 @@ export class GatewayApi {
     this.policies = policies;
     this.geo = geo;
     this.config = config;
+    this.proxies = new ProxyChain(config.trustedProxies);
     this.routes = routes;
     this.jwt = jwt;
     this.logger = logger;
@@ -101,17 +102,21 @@ export class GatewayApi {
    * The old agents' own idle-socket timeout (`connectTimeoutMs`, the same value used to build
    * them) reclaims them shortly after they go idle; only final process shutdown forcibly destroys
    * whatever pools are current at that moment (`destroy()` below).
+   * The JWT verifier belongs to the same document, so it is swapped in the same step.
    * @param {RouteTable} routes
    * @param {string} revision
+   * @param {import('../jwt-verifier.js').JwtVerifier|null} jwt  Verifier for `routes.jwt`.
    */
-  applyReload(routes, revision) {
+  applyReload(routes, revision, jwt) {
     const pools = GatewayApi.#buildPools(routes, this.config);
     // Breaker states carry over by route id + upstream origin (the same keys breakers.json uses), so
     // a reload does not hand a failing upstream fresh traffic; new upstreams start closed.
     BreakerStore.restore(pools, BreakerStore.capture(this.pools));
     this.routes = routes;
     this.pools = pools;
+    this.jwt = jwt;
     this.routesRevision = revision;
+    this.readyCache.at = 0; // /ready answers for the new routes, not from the old ones' cache
     const ids = new Set(routes.routes.map((r) => r.id));
     this.budget.retain(ids);
     for (const id of this.inflight.keys()) if (!ids.has(id) && !this.inflight.get(id)) this.inflight.delete(id);
@@ -136,11 +141,12 @@ export class GatewayApi {
   /** @returns {Promise<FastifyInstance>} */
   async build() {
     const { config } = this;
+    const { proxies } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
       loggerInstance: this.logger,
       logger: this.logger ? undefined : { level: config.logLevel, redact: ['req.headers.authorization', 'req.headers.cookie'] },
-      trustProxy: ProxyChain.trustProxy(config.trustProxyHops),
+      trustProxy: proxies.trustProxy(),
       disableRequestLogging: true,
       // The framework refuses a path it cannot decode before any handler runs; same answer as RouteTable.pathProblem.
       frameworkErrors: (error, request, reply) => {
@@ -148,15 +154,15 @@ export class GatewayApi {
         /** @type {import('fastify').FastifyReply} */ (/** @type {unknown} */ (reply)).code(error.statusCode ?? 400).send({ error: { code: undecodable ? 'INVALID_PATH' : 'BAD_REQUEST', message: undecodable ? 'path has malformed percent-encoding' : 'bad request' } });
       },
       requestIdHeader: false,
-      // Only when the gateway is told it sits behind something that sets these faithfully
-      // (TRUST_PROXY_HOPS above 0, the same setting that decides X-Forwarded-*) is an inbound
-      // X-Request-Id honoured; anyone else's request id is discarded and a fresh one generated,
+      // Only from one of the TRUSTED_PROXIES, which set these faithfully (the same list that decides
+      // X-Forwarded-*), is an inbound X-Request-Id honoured; anyone else's request id is discarded and a fresh one generated,
       // exactly as for X-Forwarded-For today. Same trust boundary applies to `traceparent` below.
       // The id is generated before anything else looks at a request, so its forwarding headers are cut
       // down to what our proxies wrote here.
       genReqId: (req) => {
-        ProxyChain.normalize(req.headers, config.trustProxyHops);
-        return GatewayApi.#inboundRequestId(req.headers['x-request-id'], config.trustProxyHops > 0) ?? randomUUID();
+        const peer = req.socket?.remoteAddress;
+        proxies.normalize(req.headers, peer);
+        return GatewayApi.#inboundRequestId(req.headers['x-request-id'], proxies.trusts(peer)) ?? randomUUID();
       },
       bodyLimit: Number.MAX_SAFE_INTEGER, // bodies are streamed and limited by the proxy, never buffered
       exposeHeadRoutes: false,
@@ -165,7 +171,7 @@ export class GatewayApi {
     app.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
     app.decorateRequest('trace', /** @type {any} */ (null));
     app.addHook('onRequest', async (request) => {
-      request.trace = TraceContext.forRequest(/** @type {string|undefined} */ (request.headers.traceparent), config.trustProxyHops > 0);
+      request.trace = TraceContext.forRequest(/** @type {string|undefined} */ (request.headers.traceparent), proxies.trusts(request.raw.socket?.remoteAddress));
     });
     app.setErrorHandler(this.#errorHandler);
     app.addHook('onSend', async (_request, reply) => this.#securityHeaders(reply));
@@ -527,25 +533,22 @@ export class GatewayApi {
 
   /**
    * The {@link import('../types.js').EdgeRequest} view of a raw handshake, under the same
-   * TRUST_PROXY_HOPS rules Fastify applies to plain requests (client address, protocol, host, request id).
+   * TRUSTED_PROXIES rules Fastify applies to plain requests (client address, protocol, host, request id).
    * @param {import('node:http').IncomingMessage} raw
    * @param {import('node:stream').Duplex} socket
    * @returns {import('../types.js').EdgeRequest}
    */
   #edgeRequest(raw, socket) {
-    const hops = this.config.trustProxyHops;
-    const trusted = hops > 0;
-    ProxyChain.normalize(raw.headers, hops);
+    const remote = /** @type {import('node:net').Socket} */ (socket).remoteAddress ?? '';
+    const trusted = this.proxies.trusts(remote);
+    this.proxies.normalize(raw.headers, remote);
     // The nearest proxy's value, as Fastify reads a list in these headers.
     const last = (/** @type {string|string[]|undefined} */ h) => String(h ?? '').split(',').at(-1)?.trim() ?? '';
-    const remote = /** @type {import('node:net').Socket} */ (socket).remoteAddress ?? '';
-    const chain = ProxyChain.trusted(raw.headers['x-forwarded-for'], hops) ?? [];
     const encrypted = Boolean(/** @type {import('node:tls').TLSSocket} */ (socket).encrypted);
     const host = (trusted && last(raw.headers['x-forwarded-host'])) || String(raw.headers.host ?? '');
     return {
       headers: raw.headers,
-      ip: chain[0] ?? remote,
-      ips: trusted ? [remote, ...[...chain].reverse()] : undefined,
+      ip: this.proxies.clientAddress(raw.headers['x-forwarded-for'], remote),
       protocol: (trusted && last(raw.headers['x-forwarded-proto'])) || (encrypted ? 'https' : 'http'),
       hostname: RouteTable.hostOf(host),
       id: GatewayApi.#inboundRequestId(raw.headers['x-request-id'], trusted) ?? randomUUID(),

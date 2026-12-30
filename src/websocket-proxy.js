@@ -60,27 +60,30 @@ export class WebSocketProxy {
       }
       const { upstream, attempt } = picked;
       const path = RouteTable.rewrite(route, request.url.split('?')[0]) + (request.url.includes('?') ? request.url.slice(request.url.indexOf('?')) : '');
-      const headers = this.proxy.requestHeaders(request, route, upstream, extra);
-      headers.connection = 'Upgrade';
-      headers.upgrade = 'websocket';
-      const req = upstream.client.request({
-        protocol: upstream.url.protocol,
-        hostname: upstream.url.hostname,
-        port: upstream.url.port || (upstream.tls ? 443 : 80),
-        method: 'GET',
-        path,
-        headers,
-        agent: false, // an upgraded socket leaves the pool anyway; a fresh connection per tunnel
-        setHost: false,
-        ...upstream.tlsOptions,
-      });
+      /** @type {import('node:http').ClientRequest} */
+      let req;
+      try {
+        const headers = this.proxy.requestHeaders(request, route, upstream, extra);
+        headers.connection = 'Upgrade';
+        headers.upgrade = 'websocket';
+        // No agent: an upgraded socket leaves the pool anyway; a fresh connection per tunnel.
+        req = upstream.request({ method: 'GET', path, headers, agent: false, ...upstream.tlsOptions });
+      } catch {
+        // A header value HTTP cannot carry. Not the upstream's doing, and not a reason to leave the socket open.
+        pool.release(upstream, attempt, { onTransition });
+        WebSocketProxy.refuse(socket, 500, { code: 'INTERNAL_ERROR', message: 'internal error' });
+        close();
+        return resolve({ status: 500, upstream: upstream.origin });
+      }
       let settled = false;
       const timer = setTimeout(() => req.destroy(Object.assign(new Error(`upstream did not answer the handshake within ${timeoutMs}ms`), { code: 'TIMEOUT' })), timeoutMs);
       timer.unref();
       // The client leaving before the upstream answered ends the attempt too.
       const onClientGone = () => { if (!settled) req.destroy(Object.assign(new Error('client closed during the handshake'), { code: 'CLIENT_GONE' })); };
       socket.once('close', onClientGone);
-      const settle = () => { settled = true; clearTimeout(timer); socket.off('close', onClientGone); };
+      socket.once('end', onClientGone);
+      socket.read(0); // nobody reads a handshake socket, and only a read notices that the client hung up; data stays buffered
+      const settle = () => { settled = true; clearTimeout(timer); socket.off('close', onClientGone); socket.off('end', onClientGone); };
 
       req.on('upgrade', (res, upSocket, upHead) => {
         settle();
@@ -140,7 +143,7 @@ export class WebSocketProxy {
       req.on('error', (err) => {
         settle();
         const code = /** @type {{ code?: string }} */ (err).code;
-        if (code === 'CLIENT_GONE') { close(); return resolve({ status: 499, upstream: upstream.origin }); }
+        if (code === 'CLIENT_GONE') { pool.release(upstream, attempt, { onTransition }); socket.destroy(); close(); return resolve({ status: 499, upstream: upstream.origin }); }
         hooks.onUpstreamError(upstream, err);
         pool.fail(upstream, attempt, { onTransition });
         const timedOut = code === 'TIMEOUT';

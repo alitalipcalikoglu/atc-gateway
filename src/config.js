@@ -1,4 +1,4 @@
-import { ProxyChain } from './proxy-chain.js';
+import { ProxyChain, ProxyListError } from './proxy-chain.js';
 
 export class ConfigError extends Error {
   /** @param {string} message */
@@ -15,7 +15,7 @@ export class Config {
     this.port = v.port;
     this.host = v.host;
     this.logLevel = v.logLevel;
-    this.trustProxyHops = v.trustProxyHops;
+    this.trustedProxies = v.trustedProxies;
     this.tls = v.tls;
     this.routesFile = v.routesFile;
     this.rateLimitMax = v.rateLimitMax;
@@ -73,7 +73,7 @@ export class Config {
       port: r.port('PORT', 3000),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: Config.#logLevel(r.optional('LOG_LEVEL') || 'info'),
-      trustProxyHops: Config.#trustProxyHops(r),
+      trustedProxies: Config.#trustedProxies(r),
       tls: certPath ? { certPath, keyPath } : null,
       routesFile: r.optional('ROUTES_FILE') || './routes.json',
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 300, { min: 1 }),
@@ -106,13 +106,21 @@ export class Config {
   }
 
   /**
-   * `TRUST_PROXY_HOPS`: how many reverse proxies stand in front of the gateway (see {@link ProxyChain}),
-   * the same variable, meaning and error as in every other service (core's `parseTrustProxyHops`).
+   * `TRUSTED_PROXIES`: the reverse proxies in front of the gateway whose forwarding headers count (see
+   * {@link ProxyChain}), the same variable, meaning and errors as in every other service (core's
+   * `parseTrustedProxies`).
    * @param {EnvReader} r
    */
-  static #trustProxyHops(r) {
-    if (r.optional('TRUST_PROXY') !== '') throw new ConfigError('TRUST_PROXY is no longer supported: remove it and set TRUST_PROXY_HOPS to the number of reverse proxies in front of this service (0 = none)');
-    return r.integer('TRUST_PROXY_HOPS', 0, { min: 0, max: ProxyChain.MAX_HOPS });
+  static #trustedProxies(r) {
+    for (const old of ['TRUST_PROXY', 'TRUST_PROXY_HOPS']) {
+      if (r.optional(old) !== '') throw new ConfigError(`${old} is no longer supported: remove it and set TRUSTED_PROXIES to the addresses or CIDR ranges of the reverse proxies in front of this service (empty = none)`);
+    }
+    try {
+      return new ProxyChain(r.optional('TRUSTED_PROXIES').split(',').map((s) => s.trim()).filter(Boolean)).trustedProxies;
+    } catch (err) {
+      if (err instanceof ProxyListError) throw new ConfigError(`TRUSTED_PROXIES: ${err.message}`);
+      throw err;
+    }
   }
 
   /**

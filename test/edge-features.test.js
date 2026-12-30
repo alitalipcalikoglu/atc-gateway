@@ -292,7 +292,7 @@ test('breakers: GatewayApi restores saved states at start and carries them over 
     await gw.app.inject({ url: '/p/x' });
     const [u] = /** @type {UpstreamPool} */ (gw.api.pools.get('p')).upstreams;
     assert.equal(u.state, 'open');
-    gw.api.applyReload(RouteTable.parse({ routes }, routesEnv), 'rev2');
+    gw.api.applyReload(RouteTable.parse({ routes }, routesEnv), 'rev2', null);
     const [u2] = /** @type {UpstreamPool} */ (gw.api.pools.get('p')).upstreams;
     assert.deepEqual([u2.state, u2.openedAt], ['open', u.openedAt], 'the reload kept the open breaker and its openedAt');
     store.flush();
@@ -413,9 +413,9 @@ test('websocket: no upgrade listener is attached while no route enables websocke
   const gw = await gateway([{ id: 'a', pathPrefix: '/a/', upstreams: ['http://127.0.0.1:1'] }]);
   try {
     assert.equal(gw.app.server.listenerCount('upgrade'), 0);
-    gw.api.applyReload(RouteTable.parse({ routes: [{ id: 'a', pathPrefix: '/a/', upstreams: ['http://127.0.0.1:1'], websocket: true }] }, routesEnv), 'r2');
+    gw.api.applyReload(RouteTable.parse({ routes: [{ id: 'a', pathPrefix: '/a/', upstreams: ['http://127.0.0.1:1'], websocket: true }] }, routesEnv), 'r2', null);
     assert.equal(gw.app.server.listenerCount('upgrade'), 1);
-    gw.api.applyReload(RouteTable.parse({ routes: [{ id: 'a', pathPrefix: '/a/', upstreams: ['http://127.0.0.1:1'] }] }, routesEnv), 'r3');
+    gw.api.applyReload(RouteTable.parse({ routes: [{ id: 'a', pathPrefix: '/a/', upstreams: ['http://127.0.0.1:1'] }] }, routesEnv), 'r3', null);
     assert.equal(gw.app.server.listenerCount('upgrade'), 0);
   } finally { await gw.close(); }
 });

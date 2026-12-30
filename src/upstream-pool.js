@@ -34,6 +34,7 @@ export class Upstream {
    */
   constructor(origin, { connectTimeoutMs, tls = null }) {
     this.origin = origin;
+    this.connectTimeoutMs = connectTimeoutMs;
     this.url = new URL(origin);
     this.tls = this.url.protocol === 'https:';
     /**
@@ -67,13 +68,36 @@ export class Upstream {
      * a NEWER episode has started (this upstream re-opened and was probed again), a straggling
      * result from an older episode is fenced out: it can never resolve a generation that has
      * already moved on. There is no other way for `state` to leave `half-open` except through the
-     * matching probe's own `recordSuccess`/`recordFailure`, so a mismatch can only mean "stale".
+     * matching probe's own `recordSuccess`/`recordFailure`/`releaseProbe`, so a mismatch can only
+     * mean "stale".
      */
     this.generation = 0;
   }
 
   get client() {
     return this.tls ? https : http;
+  }
+
+  /**
+   * Starts a request to this upstream, through its keep-alive agent unless `options` names another.
+   * A new connection must be usable (TCP connected, for https the TLS handshake finished) within
+   * `connectTimeoutMs`, or the request fails with `ETIMEDOUT`; a reused one already is.
+   * @param {import('node:https').RequestOptions} options
+   */
+  request(options) {
+    const req = this.client.request({ protocol: this.url.protocol, hostname: this.url.hostname, port: this.url.port || (this.tls ? 443 : 80), agent: this.agent, setHost: false, ...options });
+    req.once('socket', (s) => {
+      const socket = /** @type {import('node:tls').TLSSocket & { secureConnecting?: boolean }} */ (s);
+      if (!socket.connecting && !(this.tls && socket.secureConnecting)) return;
+      const timer = setTimeout(() => {
+        req.destroy(Object.assign(new Error(`no connection to the upstream within ${this.connectTimeoutMs}ms`), { code: 'ETIMEDOUT' }));
+      }, this.connectTimeoutMs);
+      timer.unref();
+      const done = () => clearTimeout(timer);
+      socket.once(this.tls ? 'secureConnect' : 'connect', done);
+      req.once('close', done);
+    });
+    return req;
   }
 
   /**
@@ -85,7 +109,8 @@ export class Upstream {
    */
   probe(path, timeoutMs) {
     return new Promise((resolve) => {
-      const req = this.client.request({ protocol: this.url.protocol, hostname: this.url.hostname, port: this.url.port || (this.tls ? 443 : 80), method: 'GET', path, agent: this.agent, headers: { host: this.url.host } }, (res) => {
+      const req = this.request({ method: 'GET', path, headers: { host: this.url.host } });
+      req.on('response', (res) => {
         res.resume();
         resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300);
       });
@@ -157,6 +182,17 @@ export class Upstream {
       return { from, to: 'open' };
     }
     return null;
+  }
+
+  /**
+   * The designated probe ended without a verdict (its client went away): back to `open`, due at once,
+   * so the next request becomes the probe instead of the upstream staying `half-open` for ever.
+   * @returns {Transition}
+   */
+  releaseProbe() {
+    this.state = 'open';
+    this.downUntil = 0;
+    return { from: 'half-open', to: 'open' };
   }
 
   /** @returns {{ state: BreakerState, openedAt: number, failures: number }} */
@@ -287,6 +323,19 @@ export class UpstreamPool {
     if (!UpstreamPool.#authoritative(u, attempt)) return;
     const t = u.recordSuccess();
     if (t) onTransition?.(u, t);
+  }
+
+  /**
+   * Ends an attempt that proved nothing about the upstream (the client went away, stalled or sent too
+   * much). Every attempt handed out by {@link next} ends in exactly one of `fail`, `succeed` and
+   * `release`; only the current half-open probe has anything to give back here.
+   * @param {Upstream} u
+   * @param {Attempt} attempt
+   * @param {{ onTransition?: (u: Upstream, t: Transition) => void }} [o]
+   */
+  release(u, attempt, { onTransition } = {}) {
+    if (attempt.kind !== 'probe' || u.state !== 'half-open' || !UpstreamPool.#authoritative(u, attempt)) return;
+    onTransition?.(u, u.releaseProbe());
   }
 
   /**

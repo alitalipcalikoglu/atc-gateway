@@ -26,7 +26,13 @@ export class JwtVerifier {
   constructor(s) {
     this.issuer = s.issuer;
     this.audience = s.audience;
+    this.jwksUrl = s.jwksUrl;
     this.jwks = createRemoteJWKSet(new URL(s.jwksUrl), { cacheMaxAge: 600_000, cooldownDuration: 30_000, timeoutDuration: 5_000 });
+  }
+
+  /** Whether this verifier was built from the same settings. @param {import('./types.js').JwtSettings} s */
+  matches(s) {
+    return s.issuer === this.issuer && s.audience === this.audience && s.jwksUrl === this.jwksUrl;
   }
 
   /**

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer, IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
+import { Duplex } from 'node:stream';
 import { after, before, test } from 'node:test';
 import { GatewayApi } from '../src/http/gateway-api.js';
 import { RouteTable } from '../src/route-table.js';
@@ -27,14 +29,14 @@ const VALID_TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
 const HEX32 = /^[0-9a-f]{32}$/;
 
-/** @param {number} hops */
-async function buildApp(hops) {
+/** @param {string[]} trustedProxies */
+async function buildApp(trustedProxies) {
   const doc = /** @type {any} */ (routesDoc({ api: origin(echo), files: origin(echo), auth: origin(echo) }));
   doc.routes.push({ id: 'geo', pathPrefix: '/geo/', upstreams: [origin(echo)], geo: true });
   doc.routes.push({ id: 'tight', pathPrefix: '/tight/', upstreams: [origin(echo)], rateLimit: 2 });
   doc.routes.push({ id: 'ws', pathPrefix: '/ws/', upstreams: [origin(echo)], websocket: true });
   const routes = RouteTable.parse(doc, routesEnv);
-  const config = testConfig({ TRUST_PROXY_HOPS: String(hops), GEO_URL: 'http://127.0.0.1:1', GEO_API_KEY: 'g'.repeat(40) });
+  const config = testConfig({ TRUSTED_PROXIES: trustedProxies.join(','), GEO_URL: 'http://127.0.0.1:1', GEO_API_KEY: 'g'.repeat(40) });
   /** @type {string[]} */
   const looked = [];
   const geo = /** @type {any} */ ({ stats: { errors: 0 }, lookup: async (/** @type {string} */ ip) => { looked.push(ip); return { country: 'TR', timezone: '', continent: 'AS' }; } });
@@ -46,23 +48,23 @@ async function buildApp(hops) {
 
 /** @type {Awaited<ReturnType<typeof buildApp>>} */ let untrusted;
 /** @type {Awaited<ReturnType<typeof buildApp>>} */ let trusted;
-/** @type {Awaited<ReturnType<typeof buildApp>>} */ let twoHops;
+/** @type {Awaited<ReturnType<typeof buildApp>>} */ let twoProxies;
 
 before(async () => {
   await listen(echo);
-  untrusted = await buildApp(0);
-  trusted = await buildApp(1);
-  twoHops = await buildApp(2);
-  for (const { app } of [untrusted, trusted, twoHops]) await app.listen({ port: 0, host: '127.0.0.1' });
+  untrusted = await buildApp([]);
+  trusted = await buildApp(['127.0.0.1']);
+  twoProxies = await buildApp(['127.0.0.1', '10.0.0.0/24']);
+  for (const { app } of [untrusted, trusted, twoProxies]) await app.listen({ port: 0, host: '127.0.0.1' });
 });
 after(async () => {
   await untrusted.app.close(); untrusted.api.destroy();
   await trusted.app.close(); trusted.api.destroy();
-  await twoHops.app.close(); twoHops.api.destroy();
+  await twoProxies.app.close(); twoProxies.api.destroy();
   echo.close();
 });
 
-test('TRUST_PROXY_HOPS=0 (default): an inbound X-Request-Id and traceparent from the client are discarded', async () => {
+test('no TRUSTED_PROXIES (default): an inbound X-Request-Id and traceparent from the client are discarded', async () => {
   const res = await untrusted.app.inject({ url: '/files/x', headers: { 'x-request-id': 'client-supplied-id', traceparent: VALID_TRACEPARENT } });
   assert.equal(res.statusCode, 200, res.body);
   const upstream = res.json().headers;
@@ -74,7 +76,7 @@ test('TRUST_PROXY_HOPS=0 (default): an inbound X-Request-Id and traceparent from
   assert.equal(res.headers.traceparent, upstream.traceparent);
 });
 
-test('TRUST_PROXY_HOPS=1: a well-formed inbound X-Request-Id and traceparent are honoured', async () => {
+test('from a listed proxy: a well-formed inbound X-Request-Id and traceparent are honoured', async () => {
   const res = await trusted.app.inject({ url: '/files/x', headers: { 'x-request-id': 'edge-proxy-req-42', traceparent: VALID_TRACEPARENT } });
   assert.equal(res.statusCode, 200, res.body);
   const upstream = res.json().headers;
@@ -86,7 +88,7 @@ test('TRUST_PROXY_HOPS=1: a well-formed inbound X-Request-Id and traceparent are
   assert.equal(res.headers.traceparent, upstream.traceparent, 'gateway and upstream agree on the trace it propagated');
 });
 
-test('TRUST_PROXY_HOPS=1: a malformed or injected X-Request-Id is still rejected, not blindly trusted', async () => {
+test('from a listed proxy: a malformed or injected X-Request-Id is still rejected, not blindly trusted', async () => {
   for (const bad of ['', 'has a space', 'line\ninjection', 'a'.repeat(500)]) {
     const res = await trusted.app.inject({ url: '/files/x', headers: { 'x-request-id': bad } });
     assert.equal(res.statusCode, 200, res.body);
@@ -96,7 +98,7 @@ test('TRUST_PROXY_HOPS=1: a malformed or injected X-Request-Id is still rejected
   }
 });
 
-test('TRUST_PROXY_HOPS=1: a malformed or reserved traceparent falls back to a fresh trace, not a crash', async () => {
+test('from a listed proxy: a malformed or reserved traceparent falls back to a fresh trace, not a crash', async () => {
   for (const bad of ['not-a-traceparent', '00-00000000000000000000000000000000-00f067aa0ba902b7-01', '01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01']) {
     const res = await trusted.app.inject({ url: '/files/x', headers: { traceparent: bad } });
     assert.equal(res.statusCode, 200, res.body);
@@ -153,19 +155,18 @@ for (const [kind, ask] of /** @type {const} */ ([['HTTP', overHttp], ['WebSocket
     assert.deepEqual(await ask(untrusted, { 'x-forwarded-for': '6.6.6.6', 'x-forwarded-host': 'evil.test', 'x-forwarded-proto': 'https', ...noise }), direct);
   });
 
-  test(`${kind}: the client is the entry the outermost trusted proxy appended, whatever the client wrote before it`, async () => {
+  test(`${kind}: the client is the entry the outermost trusted proxy appended, whatever the client wrote before it, and the upstream is told the client only`, async () => {
     const extra = { 'x-forwarded-host': 'shop.example', 'x-forwarded-proto': 'https', ...noise };
     const at = { host: 'shop.example', proto: 'https' };
-    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '203.0.113.9', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9, 127.0.0.1', ...at });
-    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, 7.7.7.7, 203.0.113.9', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9, 127.0.0.1', ...at });
-    assert.deepEqual(await ask(twoHops, { 'x-forwarded-for': '6.6.6.6, 203.0.113.9, 10.0.0.4', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9, 10.0.0.4, 127.0.0.1', ...at });
-    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, [2001:db8::1]:4711', ...extra }), { client: '2001:db8::1', chain: '2001:db8::1, 127.0.0.1', ...at });
+    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '203.0.113.9', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9', ...at });
+    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, 7.7.7.7, 203.0.113.9', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9', ...at });
+    assert.deepEqual(await ask(twoProxies, { 'x-forwarded-for': '6.6.6.6, 203.0.113.9, 10.0.0.4', ...extra }), { client: '203.0.113.9', chain: '203.0.113.9', ...at });
+    assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, [2001:db8::1]:4711', ...extra }), { client: '2001:db8::1', chain: '2001:db8::1', ...at });
   });
 
-  test(`${kind}: a request that did not come through the whole chain falls back to the socket address and loses the other headers`, async () => {
+  test(`${kind}: a request that was not forwarded by a listed proxy falls back to the socket address and loses the other headers`, async () => {
     const extra = { 'x-forwarded-host': 'evil.test', 'x-forwarded-proto': 'https', ...noise };
     assert.deepEqual(await ask(trusted, extra), direct);
-    assert.deepEqual(await ask(twoHops, { 'x-forwarded-for': '6.6.6.6', ...extra }), direct);
     assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, unknown', ...extra }), direct);
     assert.deepEqual(await ask(trusted, { 'x-forwarded-for': '6.6.6.6, ', ...extra }), direct);
   });
@@ -176,4 +177,39 @@ test('the local rate limit cannot be reset by writing another address in front o
   for (const forged of ['1.1.1.1', '2.2.2.2', '3.3.3.3']) codes.push((await trusted.app.inject({ url: '/tight/x', headers: { 'x-forwarded-for': `${forged}, 203.0.113.50` } })).statusCode);
   assert.deepEqual(codes, [200, 200, 429]);
   assert.equal((await trusted.app.inject({ url: '/tight/x', headers: { 'x-forwarded-for': '203.0.113.51' } })).statusCode, 200, 'another client has its own');
+});
+
+/**
+ * The table atc-service-core's own suite runs too: this gateway's copy of the rules must agree with it.
+ * @type {{ requests: { name: string, trustedProxies: string[], peer: string, headers: Record<string, string>, expect: { ip: string, host: string, protocol: string } }[] }}
+ */
+const CASES = JSON.parse(readFileSync(new URL('./fixtures/proxy-cases.json', import.meta.url), 'utf8'));
+
+/** A handshake from a peer address no loopback socket can have, handed to the server's upgrade listener. @param {typeof untrusted} gw @param {string} peer @param {Record<string, string>} headers @returns {Promise<Record<string, string>>} */
+function handshakeFrom(gw, peer, headers) {
+  return new Promise((resolve) => {
+    let answer = '';
+    const socket = /** @type {any} */ (new Duplex({ read() {}, write(chunk, _enc, cb) { answer += chunk; cb(); }, final(cb) { cb(); resolve(JSON.parse(/\{.*\}/s.exec(answer)?.[0] ?? '{}').headers); } }));
+    socket.remoteAddress = peer;
+    const raw = new IncomingMessage(socket);
+    Object.assign(raw, { method: 'GET', url: '/ws/x', headers: { host: 'real.test', connection: 'Upgrade', upgrade: 'websocket', ...headers } });
+    gw.app.server.emit('upgrade', raw, socket, Buffer.alloc(0));
+  });
+}
+
+for (const c of CASES.requests) {
+  test(`proxy case, HTTP and WebSocket: ${c.name}`, async (t) => {
+    const gw = await buildApp(c.trustedProxies);
+    t.after(async () => { await gw.app.close(); gw.api.destroy(); });
+    const res = await gw.app.inject({ url: '/geo/x', headers: { host: 'real.test', ...c.headers }, remoteAddress: c.peer });
+    assert.equal(res.statusCode, 200, res.body);
+    for (const h of [res.json().headers, await handshakeFrom(gw, c.peer, c.headers)]) {
+      assert.deepEqual([h['x-client-ip'], h['x-real-ip'], h['x-forwarded-for'], h['x-forwarded-host'], h['x-forwarded-proto']], [c.expect.ip, c.expect.ip, c.expect.ip, c.expect.host, c.expect.protocol]);
+    }
+  });
+}
+
+const CORE_TABLE = new URL('../../atc-service-core/test/fixtures/proxy-cases.json', import.meta.url);
+test('the case table is byte for byte the one in atc-service-core', { skip: !existsSync(CORE_TABLE) && 'atc-service-core is not checked out next to this repository' }, () => {
+  assert.equal(readFileSync(new URL('./fixtures/proxy-cases.json', import.meta.url), 'utf8'), readFileSync(CORE_TABLE, 'utf8'));
 });

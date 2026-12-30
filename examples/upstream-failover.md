@@ -57,5 +57,5 @@ Access log line for a retried request shows the upstream that finally answered:
 |---|---|
 | `UPSTREAM_COOLDOWN_MS` | How long a failed upstream is skipped. Shorter = faster recovery, more probing failures. |
 | `UPSTREAM_HEALTH_INTERVAL_MS` | Active health check period; `0` leaves only the passive breaker. |
-| `UPSTREAM_CONNECT_TIMEOUT_MS` | Keep-alive socket idle timeout for the agents. |
+| `UPSTREAM_CONNECT_TIMEOUT_MS` | How long a new connection may take, TLS handshake included, before the attempt fails and the next upstream is tried; also the idle timeout of kept-alive sockets. |
 | `UPSTREAM_TIMEOUT_MS` / `timeoutMs` | Header timeout; the failing upstream is also put in cooldown. |

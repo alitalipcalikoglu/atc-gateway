@@ -33,7 +33,7 @@ export class Application {
   constructor(config, routes, revision = null) {
     this.config = config;
     this.routes = routes;
-    this.jwt = routes.jwt ? new JwtVerifier(routes.jwt) : null;
+    this.jwt = Application.#verifier(routes);
     this.policies = config.ratelimit ? new RateLimitClient(config.ratelimit) : null;
     this.geo = config.geo ? new GeoClient(config.geo) : null;
     Application.#checkIntegrations(config, routes, this.policies, this.geo);
@@ -47,6 +47,16 @@ export class Application {
     /** Stage 9: serializes SIGHUP — a reload in progress coalesces a second signal into one more pass, never runs two at once. */
     this.reloading = false;
     this.reloadPending = false;
+  }
+
+  /**
+   * The verifier for a document's `jwt` block. The current one is kept while the block is unchanged:
+   * its cached signing keys keep verifying even when the JWKS endpoint is briefly away.
+   * @param {RouteTable} routes @param {JwtVerifier|null} [current] @returns {JwtVerifier|null}
+   */
+  static #verifier(routes, current = null) {
+    if (!routes.jwt) return null;
+    return current?.matches(routes.jwt) ? current : new JwtVerifier(routes.jwt);
   }
 
   /**
@@ -142,7 +152,9 @@ export class Application {
       const routes = RouteTable.load(this.config.routesFile);
       Application.#checkIntegrations(this.config, routes, this.policies, this.geo);
       const revision = routesRevision(this.config.routesFile);
-      this.api.applyReload(routes, revision);
+      const jwt = Application.#verifier(routes, this.jwt);
+      this.api.applyReload(routes, revision, jwt);
+      this.jwt = jwt;
       this.routes = routes;
       this.denials.reload(true, { revision, routes: routes.routes.length });
       log.info({ revision, routes: routes.routes.length }, 'routes reloaded');

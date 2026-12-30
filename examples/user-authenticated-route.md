@@ -16,6 +16,15 @@ Scenario: logged-in users upload images from the browser. media needs a service 
 
 `issuer` and `audience` must equal auth's `JWT_ISSUER` and `JWT_AUDIENCE`.
 
+The key in media must be marked as acting for end users and have a quota, which each user then gets:
+
+```bash
+MEDIA_API_KEYS=gateway:<64 hex>:readwrite:enduser
+KEY_QUOTA_BYTES=gateway:209715200
+```
+
+Without the flag media answers `403 END_USER_NOT_ALLOWED`, because it would otherwise file every user's uploads under the one gateway key.
+
 ## From the browser
 
 ```js
@@ -67,5 +76,7 @@ app.addHook('onRequest', async (req, reply) => {
   req.userId = req.headers['x-user-id'];
 });
 ```
+
+Use `req.userId` in every query, not only on writes: all users arrive with the same key, so a service that checks the key alone shows each of them everybody's data.
 
 Trust `X-User-*` only when the request carries the gateway's key; anything reaching the upstream by another path must not be trusted.

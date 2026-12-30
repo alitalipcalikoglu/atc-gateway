@@ -25,7 +25,7 @@ The file is read once at start and validated strictly. Secrets are referenced by
 ## Matching rules
 
 - `pathPrefix: "/api/media/"` matches `/api/media` and `/api/media/…`, not `/api/mediax`.
-- Longest prefix wins: `/api/media/` beats `/api/`.
+- Longest prefix wins: `/api/media/` beats `/api/`. A trailing slash does not count as length.
 - `exact: true` matches `pathPrefix` itself and nothing else, and goes before every prefix route (next section).
 - `host` restricts a route to one domain (compared without port, case-insensitive). With equal prefixes a host-bound route beats a host-agnostic one.
 - `pathPrefix: "/"` is the catch-all; bind it to a `host` when the gateway fronts several domains.
@@ -47,8 +47,8 @@ A public route with an injected key must reach only what it was made for. `exact
 | `POST /api/auth/v1/users?x=1` | forwarded as `POST /v1/users?x=1` |
 | `POST /api/auth/v1/auth/login` | forwarded as `POST /v1/auth/login` |
 | `GET /api/auth/v1/users` | `405`: the path picked the exact route, no other route is tried |
-| `POST /api/auth/v1/users/` , `/api/auth/v1/users/u1`, `/api/auth/v1/Users` | `404`: no route |
-| `POST /api/auth/v1//users`, `/api/auth/v1/%75sers`, `/api/auth/v1/auth/..%2fusers` | `400 INVALID_PATH`, whatever the routes are |
+| `POST /api/auth/v1/users/` , `/api/auth/v1/users/u1`, `/api/auth/v1/Users` | `404`: no route, also when a broader route such as `/api/` exists for the first and the last (a trailing slash or other letter case never falls through) |
+| `POST /api/auth/v1//users`, `/api/auth/v1/%75sers`, `/api/auth/v1/auth/..%2fusers`, `/api/auth/v1/users;x` | `400 INVALID_PATH`, whatever the routes are |
 
 An exact route and a prefix route may name the same path: `/shop` exact plus `/shop/` prefix sends the page itself to one upstream and everything below it to another.
 

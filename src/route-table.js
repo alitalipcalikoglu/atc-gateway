@@ -10,7 +10,8 @@ const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
 /**
  * Loads and validates routes.json, resolves `injectApiKey` secrets from the environment and
  * answers "which route handles this request". An exact route beats every prefix route, then the
- * longest path prefix wins; a host-specific route beats a host-agnostic one with the same path.
+ * longest path prefix wins (a trailing slash does not count); a host-specific route beats a
+ * host-agnostic one with the same path.
  */
 export class RouteTable {
   /** Every key a route object may carry; anything else is a typo and refused at parse time. */
@@ -41,7 +42,7 @@ export class RouteTable {
    */
   constructor(routes, jwt) {
     // An exact route goes first whatever its length: the prefix "/a/" is longer than the exact "/a" and matches it too.
-    this.routes = [...routes].sort((a, b) => Number(b.exact) - Number(a.exact) || b.pathPrefix.length - a.pathPrefix.length || Number(b.host !== null) - Number(a.host !== null));
+    this.routes = [...routes].sort((a, b) => Number(b.exact) - Number(a.exact) || RouteTable.#bare(b.pathPrefix).length - RouteTable.#bare(a.pathPrefix).length || Number(b.host !== null) - Number(a.host !== null));
     this.jwt = jwt;
     if (this.routes.some((r) => r.auth === 'user') && !jwt) throw new ConfigError('routes with auth "user" need a top-level "jwt" section');
   }
@@ -109,7 +110,7 @@ export class RouteTable {
     const routes = list.map((item, i) => RouteTable.#route(v, item, `routes[${i}]`, env));
     if (new Set(routes.map((r) => r.id)).size !== routes.length) throw new ConfigError('route ids must be unique');
     // "/a" and "/a/" are the same prefix but two different exact paths; an exact route may sit on a prefix route's path.
-    const keys = routes.map((r) => `${r.host ?? '*'}${r.exact ? `=${r.pathPrefix}` : `${r.pathPrefix.replace(/\/$/, '')}/`}`);
+    const keys = routes.map((r) => `${r.host ?? '*'}${r.exact ? `=${r.pathPrefix}` : `${RouteTable.#bare(r.pathPrefix)}/`}`);
     if (new Set(keys).size !== keys.length) throw new ConfigError('two routes share the same host and pathPrefix');
     let jwt = null;
     if (root.jwt !== undefined && root.jwt !== null) {
@@ -177,7 +178,7 @@ export class RouteTable {
     if (websocket && methods && !methods.includes('GET')) throw new ConfigError(`${where}.websocket needs GET in methods (the handshake is a GET)`);
     return {
       id,
-      host: o.host === undefined || o.host === null ? null : v.string(o.host, `${where}.host`, 1, 253).toLowerCase(),
+      host: o.host === undefined || o.host === null ? null : v.string(o.host, `${where}.host`, 1, 253).toLowerCase().replace(/\.$/, ''),
       pathPrefix,
       exact,
       stripPrefix,
@@ -295,20 +296,24 @@ export class RouteTable {
 
   /**
    * Why a request path (query already removed) is refused before route matching, or null. Whatever
-   * passes has one spelling, so the path the table compares is the path the upstream resolves:
+   * passes differs from the path the upstream resolves in letter case or a trailing slash at most,
+   * and {@link RouteTable.match} handles those two:
    *
    * - it starts with `/` (no absolute-form target, no `*`) and has no `#`, which routers cut off;
+   * - no `;`, plain or encoded: servers with path parameters route `/users;x` as `/users`;
+   * - no encoded control character, at which some servers cut the path;
    * - no `.` or `..` segment, no empty segment (`//`), no backslash;
    * - no malformed percent-encoding, and none of a slash, a backslash or a character that needs no
    *   encoding (letters, digits, `-`, `.`, `_`, `~`): `/%75sers` is `/users` to the upstream.
    *
-   * Letter case is significant.
    * @param {string} path
    * @returns {string|null}
    */
   static pathProblem(path) {
     if (!path.startsWith('/')) return 'the request target must be an absolute path';
     if (path.includes('\\') || path.includes('#')) return 'path must not contain backslashes or a fragment';
+    if (/;|%3b/i.test(path)) return 'path must not contain ";" (path parameters)';
+    if (/%([01][0-9a-f]|7f)/i.test(path)) return 'path must not contain control characters';
     if (path.includes('//')) return 'path must not contain empty segments';
     if (path.split('/').some((s) => s === '.' || s === '..')) return 'path must not contain dot segments';
     if (/%(?![0-9a-f]{2})/i.test(path)) return 'path has malformed percent-encoding';
@@ -317,23 +322,46 @@ export class RouteTable {
   }
 
   /**
+   * The route for a path. A narrower route also decides the spellings of its path that differ in
+   * letter case or by a trailing slash, because the upstream may treat them as the same path: they
+   * match nothing (404) unless a route at least as narrow is configured for that spelling. Without
+   * this they would fall through to a broader route.
    * @param {string} host  Request host header (may carry a port).
-   * @param {string} path  Request path without query.
+   * @param {string} path  Request path without query, already accepted by {@link RouteTable.pathProblem}.
    * @returns {Route|undefined}
    */
   match(host, path) {
     const h = RouteTable.hostOf(host);
-    return this.routes.find((r) => (r.host === null || r.host === h) && (r.exact ? path === r.pathPrefix : RouteTable.#prefixMatches(r.pathPrefix, path)));
+    const folded = RouteTable.#fold(path);
+    /** @type {Route|undefined} */
+    let found;
+    let guarded = 0;
+    for (const r of this.routes) {
+      if (r.host !== null && r.host !== h) continue;
+      if (r.exact ? path === r.pathPrefix : RouteTable.#prefixMatches(r.pathPrefix, path)) found ??= r;
+      else if (r.exact ? folded === RouteTable.#fold(r.pathPrefix) : RouteTable.#prefixMatches(RouteTable.#fold(r.pathPrefix), folded)) guarded = Math.max(guarded, RouteTable.#bare(r.pathPrefix).length);
+    }
+    return found && RouteTable.#bare(found.pathPrefix).length >= guarded ? found : undefined;
+  }
+
+  /** A path without its trailing slash; "/" is the empty path. @param {string} path */
+  static #bare(path) {
+    return path.replace(/\/$/, '');
+  }
+
+  /** The form two spellings of one path share. @param {string} path */
+  static #fold(path) {
+    return RouteTable.#bare(path).toLowerCase();
   }
 
   /**
-   * Host header without its port; an IPv6 literal (`[::1]:3000`) keeps its brackets and colons.
+   * Host header without its port and without the root dot (`x.test.` is `x.test`); an IPv6 literal (`[::1]:3000`) keeps its brackets and colons.
    * @param {string} host
    */
   static hostOf(host) {
     const h = host.trim().toLowerCase();
     if (h.startsWith('[')) { const end = h.indexOf(']'); return end === -1 ? h : h.slice(0, end + 1); }
-    return h.split(':')[0];
+    return h.split(':')[0].replace(/\.$/, '');
   }
 
   /**
@@ -342,8 +370,7 @@ export class RouteTable {
    * @param {string} path
    */
   static #prefixMatches(prefix, path) {
-    if (prefix === '/') return true;
-    const bare = prefix.replace(/\/+$/, '');
+    const bare = RouteTable.#bare(prefix);
     return path === bare || path.startsWith(`${bare}/`);
   }
 

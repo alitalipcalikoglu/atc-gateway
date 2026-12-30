@@ -142,6 +142,11 @@ export class GatewayApi {
       logger: this.logger ? undefined : { level: config.logLevel, redact: ['req.headers.authorization', 'req.headers.cookie'] },
       trustProxy: ProxyChain.trustProxy(config.trustProxyHops),
       disableRequestLogging: true,
+      // The framework refuses a path it cannot decode before any handler runs; same answer as RouteTable.pathProblem.
+      frameworkErrors: (error, request, reply) => {
+        const undecodable = error.code === 'FST_ERR_BAD_URL';
+        /** @type {import('fastify').FastifyReply} */ (/** @type {unknown} */ (reply)).code(error.statusCode ?? 400).send({ error: { code: undecodable ? 'INVALID_PATH' : 'BAD_REQUEST', message: undecodable ? 'path has malformed percent-encoding' : 'bad request' } });
+      },
       requestIdHeader: false,
       // Only when the gateway is told it sits behind something that sets these faithfully
       // (TRUST_PROXY_HOPS above 0, the same setting that decides X-Forwarded-*) is an inbound

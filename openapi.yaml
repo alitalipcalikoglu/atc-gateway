@@ -18,11 +18,13 @@ x-gateway-proxy-note: >-
   methods differ per environment and are not enumerated as OpenAPI paths in this document. Each
   proxied route's own request/response contract lives in the target service's own openapi.yaml.
   Before any route is matched, a path (query excluded) with a `.` or `..` segment, an empty segment
-  (`//`), a literal backslash or `#`, malformed percent-encoding, an encoded slash or backslash, or
+  (`//`), a literal backslash or `#`, a plain or encoded semicolon, an encoded control character,
+  malformed percent-encoding, an encoded slash or backslash, or
   an encoded letter, digit, `-`, `.`, `_` or `~`, and a request target that is not an absolute path,
   is answered with `400 { error: { code: INVALID_PATH } }` and never forwarded; no route sees it. A
   route with `exact: true` matches its `pathPrefix` byte for byte (no children, no trailing slash)
-  and goes before every prefix route. Routes with
+  and goes before every prefix route. A path that differs from a narrower route only in letter case or
+  by a trailing slash answers `404 NOT_FOUND`, never a broader route. Routes with
   `websocket: true` also accept WebSocket handshakes (`GET` with `Upgrade: websocket`): the gateway
   answers `101 Switching Protocols` relayed from the upstream, or one of the JSON errors below as a
   plain HTTP response (`400 WEBSOCKET_NOT_ENABLED`, `403 ORIGIN_NOT_ALLOWED`, `503 SHUTTING_DOWN`

@@ -173,9 +173,10 @@ leak through. `X-User-*`, `X-Client-IP`, `X-Forwarded-*`, `X-Real-IP` and `X-Geo
 are always stripped and replaced with gateway-asserted values, regardless of `TRUST_PROXY_HOPS`. The client
 address behind proxies is the entry the outermost trusted one appended; what a client wrote before it is
 neither used nor forwarded. A request path is refused (`400 INVALID_PATH`) before matching when it could
-be resolved as another path (dot or empty segments, backslash, `#`, malformed encoding, encoded slashes or
+be resolved as another path (dot or empty segments, backslash, `#`, `;`, encoded control characters, malformed encoding, encoded slashes or
 unreserved characters), so the path matched is the path forwarded and a narrow route cannot be skipped by
-spelling (`RouteTable.pathProblem`). `exact: true` opens one path without its children. A policy counts the address or the verified token (`user`, `key`), never a bearer
+spelling (`RouteTable.pathProblem`). A variant of a narrower route's path in letter case or by a trailing
+slash answers `404` instead of reaching a broader route (`RouteTable.match`). `exact: true` opens one path without its children. A policy counts the address or the verified token (`user`, `key`), never a bearer
 value nobody checked. `JWT`
 verification is via JWKS (`kid`-based key selection); rotation is auth's responsibility (it can
 serve a previous key alongside the current one). `METRICS_TOKEN` compared in constant time.

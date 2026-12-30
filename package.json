@@ -20,7 +20,7 @@
     "typecheck": "tsc -p jsconfig.json"
   },
   "dependencies": {
-    "fastify": "5.12.9",
+    "fastify": "5.12.10",
     "jose": "6.2.12"
   },
   "devDependencies": {

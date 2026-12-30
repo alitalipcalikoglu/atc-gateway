@@ -6,3 +6,4 @@ LICENSE
 ecosystem.config.cjs
 routes.json
 *.atc-tmp-*
+data

@@ -34,7 +34,7 @@ const OPENAPI_DOCUMENT = readFileSync(new URL('../../openapi.yaml', import.meta.
  */
 export class GatewayApi {
   static READY_CACHE_MS = 15_000;
-  static RESERVED = new Set(['/health', '/ready', '/metrics', '/openapi.yaml', '/v1/info']);
+  static RESERVED = RouteTable.RESERVED;
 
   /**
    * @param {object} deps
@@ -187,7 +187,7 @@ export class GatewayApi {
       service: 'atc-gateway',
       version: GATEWAY_VERSION,
       apiVersion: 'v1',
-      capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence'],
+      capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence', 'exact-routes'],
       schemaVersion: null,
       serviceCore: null,
       routesRevision: this.routesRevision,
@@ -237,15 +237,6 @@ export class GatewayApi {
     reply.header('server', this.config.serverName);
   }
 
-  /**
-   * True for a path (query already removed) with a `.` or `..` segment, an encoded dot, slash or
-   * backslash (`%2e`, `%2f`, `%5c`, any case), or a literal backslash.
-   * @param {string} path
-   */
-  static unsafePath(path) {
-    return /%(2e|2f|5c)/i.test(path) || path.includes('\\') || path.split('/').some((s) => s === '.' || s === '..');
-  }
-
   /** @type {FastifyInstance['errorHandler']} */
   #errorHandler = (rawErr, request, reply) => {
     const err = /** @type {Error & { statusCode?: number, code?: string }} */ (rawErr);
@@ -272,11 +263,12 @@ export class GatewayApi {
       log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, retries: extra.retries || undefined, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
     };
 
-    // Defense in depth for routes that inject a server key: never forward a path an upstream
-    // could resolve outside the matched prefix, whether or not that upstream normalises it.
-    if (GatewayApi.unsafePath(path)) {
+    // Never forward a path an upstream could resolve to another one than the table matched: outside
+    // the route's prefix, or under a narrower route whose guards the spelling would skip.
+    const problem = RouteTable.pathProblem(path);
+    if (problem) {
       finish('-', 400);
-      return reply.code(400).send({ error: { code: 'INVALID_PATH', message: 'path must not contain dot segments or encoded dots, slashes or backslashes' } });
+      return reply.code(400).send({ error: { code: 'INVALID_PATH', message: problem } });
     }
     const route = this.routes.match(request.hostname, path);
     if (!route) {
@@ -496,7 +488,8 @@ export class GatewayApi {
       WebSocketProxy.refuse(socket, status, { code, message }, { ...headers, 'x-request-id': request.id, server: this.config.serverName, 'x-content-type-options': 'nosniff' });
     };
     if (this.closing) return refuse('-', 503, 'SHUTTING_DOWN', 'the gateway is shutting down');
-    if (GatewayApi.unsafePath(path)) return refuse('-', 400, 'INVALID_PATH', 'path must not contain dot segments or encoded dots, slashes or backslashes');
+    const problem = RouteTable.pathProblem(path);
+    if (problem) return refuse('-', 400, 'INVALID_PATH', problem);
     const route = this.routes.match(request.hostname, path);
     if (!route) {
       this.metrics.gateway.noRoute += 1;

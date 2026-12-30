@@ -35,6 +35,7 @@
  * @property {string} id
  * @property {string|null} host            Exact host to match (lower-case, no port), null = any.
  * @property {string} pathPrefix           Must start with "/". "/" matches everything.
+ * @property {boolean} exact               true = only `pathPrefix` itself matches, byte for byte; no children, no trailing slash.
  * @property {string|null} stripPrefix     Removed from the path before forwarding.
  * @property {string[]} upstreams          Origins like http://10.0.0.3:3003.
  * @property {Record<string, UpstreamTls>} tls  TLS options per https upstream origin (PEM contents already read).

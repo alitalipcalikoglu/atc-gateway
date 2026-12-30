@@ -88,7 +88,7 @@ export class Application {
     this.api.startHealthChecks(app.log);
     app.log.info({
       tls: this.config.tls !== null,
-      routes: this.routes.routes.map((r) => ({ id: r.id, host: r.host, prefix: r.pathPrefix, upstreams: r.upstreams.length, auth: r.auth, injectsKey: r.injectApiKey !== null, policy: r.policy?.name ?? null, geo: r.geo })),
+      routes: this.routes.routes.map((r) => ({ id: r.id, host: r.host, prefix: r.pathPrefix, exact: r.exact, upstreams: r.upstreams.length, auth: r.auth, injectsKey: r.injectApiKey !== null, policy: r.policy?.name ?? null, geo: r.geo })),
       integrations: { ratelimit: this.policies !== null, geo: this.geo !== null },
       breakersRestored: this.api.restoredBreakers ?? 0,
       jwt: this.routes.jwt ? { issuer: this.routes.jwt.issuer, audience: this.routes.jwt.audience } : null,

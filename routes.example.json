@@ -6,8 +6,21 @@
   },
   "routes": [
     {
+      "id": "auth-register",
+      "pathPrefix": "/api/auth/v1/users",
+      "exact": true,
+      "stripPrefix": "/api/auth",
+      "upstreams": ["http://10.0.0.2:3002"],
+      "methods": ["POST", "OPTIONS"],
+      "injectApiKey": "AUTH_API_KEY",
+      "cors": ["https://shop.example.com"],
+      "rateLimit": 60,
+      "bodyLimit": 16384,
+      "policy": { "name": "login", "subject": "ip", "failOpen": false }
+    },
+    {
       "id": "auth-public",
-      "pathPrefix": "/api/auth/",
+      "pathPrefix": "/api/auth/v1/auth/",
       "stripPrefix": "/api/auth",
       "upstreams": ["http://10.0.0.2:3002"],
       "methods": ["POST", "OPTIONS"],

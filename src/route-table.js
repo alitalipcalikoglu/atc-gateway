@@ -9,12 +9,12 @@ const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
 
 /**
  * Loads and validates routes.json, resolves `injectApiKey` secrets from the environment and
- * answers "which route handles this request". Longest path prefix wins; a host-specific route
- * beats a host-agnostic one with the same prefix.
+ * answers "which route handles this request". An exact route beats every prefix route, then the
+ * longest path prefix wins; a host-specific route beats a host-agnostic one with the same path.
  */
 export class RouteTable {
   /** Every key a route object may carry; anything else is a typo and refused at parse time. */
-  static FIELDS = new Set(['id', 'host', 'pathPrefix', 'stripPrefix', 'upstreams', 'methods', 'auth', 'injectApiKey', 'cors', 'rateLimit', 'bodyLimit', 'timeoutMs', 'healthPath', 'policy', 'geo', 'failFast', 'headers', 'retry', 'websocket', 'maxConcurrent']);
+  static FIELDS = new Set(['id', 'host', 'pathPrefix', 'exact', 'stripPrefix', 'upstreams', 'methods', 'auth', 'injectApiKey', 'cors', 'rateLimit', 'bodyLimit', 'timeoutMs', 'healthPath', 'policy', 'geo', 'failFast', 'headers', 'retry', 'websocket', 'maxConcurrent']);
   /** Keys of the other objects in routes.json; unknown ones are refused like unknown route fields. */
   static ROOT_FIELDS = new Set(['routes', 'jwt']);
   static JWT_FIELDS = new Set(['jwksUrl', 'issuer', 'audience']);
@@ -22,6 +22,14 @@ export class RouteTable {
   static RETRY_FIELDS = new Set(['attempts', 'on', 'budgetPercent']);
   static UPSTREAM_FIELDS = new Set(['url', 'tls']);
   static TLS_FIELDS = new Set(['ca', 'cert', 'key', 'servername', 'rejectUnauthorized']);
+  /** The gateway's own endpoints; they are answered before any route. */
+  static RESERVED = new Set(['/health', '/ready', '/metrics', '/openapi.yaml', '/v1/info']);
+  /**
+   * `/` alone, or segments of unreserved characters (RFC 3986) with an optional trailing slash. A
+   * character outside this set has several spellings (`:` and `%3A`), and a request using another one
+   * than the route would miss it and fall through to a broader route.
+   */
+  static PATH = /^(\/|(\/[A-Za-z0-9._~-]+)+\/?)$/;
   static RETRY_ON = new Set([502, 503, 504, 'connect']);
   static MAX_RETRY_ATTEMPTS = 3;
   /** Pause before a retry. The proxy sends a retry at once (to the next upstream), so it is 0; it stays in the budget formula. */
@@ -32,7 +40,8 @@ export class RouteTable {
    * @param {import('./types.js').JwtSettings|null} jwt
    */
   constructor(routes, jwt) {
-    this.routes = [...routes].sort((a, b) => b.pathPrefix.length - a.pathPrefix.length || Number(b.host !== null) - Number(a.host !== null));
+    // An exact route goes first whatever its length: the prefix "/a/" is longer than the exact "/a" and matches it too.
+    this.routes = [...routes].sort((a, b) => Number(b.exact) - Number(a.exact) || b.pathPrefix.length - a.pathPrefix.length || Number(b.host !== null) - Number(a.host !== null));
     this.jwt = jwt;
     if (this.routes.some((r) => r.auth === 'user') && !jwt) throw new ConfigError('routes with auth "user" need a top-level "jwt" section');
   }
@@ -99,7 +108,8 @@ export class RouteTable {
     if (list.length === 0) throw new ConfigError('routes must contain at least one route');
     const routes = list.map((item, i) => RouteTable.#route(v, item, `routes[${i}]`, env));
     if (new Set(routes.map((r) => r.id)).size !== routes.length) throw new ConfigError('route ids must be unique');
-    const keys = routes.map((r) => `${r.host ?? '*'}${r.pathPrefix}`);
+    // "/a" and "/a/" are the same prefix but two different exact paths; an exact route may sit on a prefix route's path.
+    const keys = routes.map((r) => `${r.host ?? '*'}${r.exact ? `=${r.pathPrefix}` : `${r.pathPrefix.replace(/\/$/, '')}/`}`);
     if (new Set(keys).size !== keys.length) throw new ConfigError('two routes share the same host and pathPrefix');
     let jwt = null;
     if (root.jwt !== undefined && root.jwt !== null) {
@@ -127,7 +137,9 @@ export class RouteTable {
     const id = v.string(o.id, `${where}.id`, 1, 60);
     if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new ConfigError(`${where}.id must be lower-case letters, digits and dashes`);
     const pathPrefix = v.string(o.pathPrefix, `${where}.pathPrefix`, 1, 500);
-    if (!pathPrefix.startsWith('/') || pathPrefix.includes('..') || /\s/.test(pathPrefix)) throw new ConfigError(`${where}.pathPrefix must be an absolute path`);
+    if (!RouteTable.PATH.test(pathPrefix) || RouteTable.pathProblem(pathPrefix)) throw new ConfigError(`${where}.pathPrefix must be an absolute path of letters, digits, "-", ".", "_", "~" and single slashes, without dot segments`);
+    const exact = o.exact === undefined || o.exact === null ? false : v.boolean(o.exact, `${where}.exact`);
+    if (exact && RouteTable.RESERVED.has(pathPrefix)) throw new ConfigError(`${where}.exact on ${pathPrefix} can never match: the gateway answers that path itself`);
     let stripPrefix = o.stripPrefix === undefined || o.stripPrefix === null ? null : v.string(o.stripPrefix, `${where}.stripPrefix`, 1, 500);
     if (stripPrefix !== null) {
       stripPrefix = stripPrefix.replace(/\/+$/, '');
@@ -167,6 +179,7 @@ export class RouteTable {
       id,
       host: o.host === undefined || o.host === null ? null : v.string(o.host, `${where}.host`, 1, 253).toLowerCase(),
       pathPrefix,
+      exact,
       stripPrefix,
       upstreams,
       tls,
@@ -281,13 +294,36 @@ export class RouteTable {
   }
 
   /**
+   * Why a request path (query already removed) is refused before route matching, or null. Whatever
+   * passes has one spelling, so the path the table compares is the path the upstream resolves:
+   *
+   * - it starts with `/` (no absolute-form target, no `*`) and has no `#`, which routers cut off;
+   * - no `.` or `..` segment, no empty segment (`//`), no backslash;
+   * - no malformed percent-encoding, and none of a slash, a backslash or a character that needs no
+   *   encoding (letters, digits, `-`, `.`, `_`, `~`): `/%75sers` is `/users` to the upstream.
+   *
+   * Letter case is significant.
+   * @param {string} path
+   * @returns {string|null}
+   */
+  static pathProblem(path) {
+    if (!path.startsWith('/')) return 'the request target must be an absolute path';
+    if (path.includes('\\') || path.includes('#')) return 'path must not contain backslashes or a fragment';
+    if (path.includes('//')) return 'path must not contain empty segments';
+    if (path.split('/').some((s) => s === '.' || s === '..')) return 'path must not contain dot segments';
+    if (/%(?![0-9a-f]{2})/i.test(path)) return 'path has malformed percent-encoding';
+    if (/%(2[def]|3[0-9]|4[1-9a-f]|5[0-9acf]|6[1-9a-f]|7[0-9ae])/i.test(path)) return 'path must not encode slashes, backslashes, letters, digits, "-", ".", "_" or "~"';
+    return null;
+  }
+
+  /**
    * @param {string} host  Request host header (may carry a port).
    * @param {string} path  Request path without query.
    * @returns {Route|undefined}
    */
   match(host, path) {
     const h = RouteTable.hostOf(host);
-    return this.routes.find((r) => (r.host === null || r.host === h) && RouteTable.#prefixMatches(r.pathPrefix, path));
+    return this.routes.find((r) => (r.host === null || r.host === h) && (r.exact ? path === r.pathPrefix : RouteTable.#prefixMatches(r.pathPrefix, path)));
   }
 
   /**

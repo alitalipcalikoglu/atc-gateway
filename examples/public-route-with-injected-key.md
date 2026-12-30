@@ -2,10 +2,13 @@
 
 Scenario: your single-page app calls auth directly for login and registration, but auth only accepts backend API keys. The gateway adds the key.
 
-## Route
+## Routes
 
 ```json
-{ "id": "auth-public", "pathPrefix": "/api/auth/", "stripPrefix": "/api/auth",
+{ "id": "auth-register", "pathPrefix": "/api/auth/v1/users", "exact": true, "stripPrefix": "/api/auth",
+  "upstreams": ["http://10.0.0.2:3002"], "methods": ["POST", "OPTIONS"],
+  "injectApiKey": "AUTH_API_KEY", "cors": ["https://shop.example.com"], "rateLimit": 60, "bodyLimit": 16384 },
+{ "id": "auth-public", "pathPrefix": "/api/auth/v1/auth/", "stripPrefix": "/api/auth",
   "upstreams": ["http://10.0.0.2:3002"], "methods": ["POST", "OPTIONS"],
   "injectApiKey": "AUTH_API_KEY", "cors": ["https://shop.example.com"], "rateLimit": 60, "bodyLimit": 16384 }
 ```
@@ -46,11 +49,12 @@ auth stores `X-Client-IP` in its audit log and shows it in password-reset mails;
 
 A public route with an injected key hands that key's power to anyone. Limit the blast radius:
 
+- `pathPrefix`: the endpoints of the flow, never the whole service. `exact: true` opens registration (`POST /v1/users`) without the paths below it.
 - `methods`: only what the flow needs (`POST`, plus `OPTIONS` for CORS).
 - `rateLimit`: login and registration are brute-force targets; 60/min per IP is generous.
 - `bodyLimit`: login bodies are tiny.
 - Use a **dedicated** key (`gateway:…`) so rotating it does not affect other callers.
-- Do not expose administrative paths this way. `GET /api/auth/v1/users` on the route above answers `405` because `GET` is not listed; a separate route for admin traffic should use `auth: "user"` and an upstream that checks `X-User-*`.
+- Do not expose administrative paths this way. `GET /api/auth/v1/users` above answers `405` because `GET` is not listed, and `/api/auth/v1/users/<id>` answers `404` because no route covers it; a separate route for admin traffic should use `auth: "user"` and an upstream that checks `X-User-*`.
 
 ## Error responses you will see
 

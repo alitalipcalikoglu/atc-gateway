@@ -1,6 +1,6 @@
 # atc-gateway
 
-The single public entry point in front of the other services. It routes by host and path prefix, verifies end-user access tokens against the auth service's JWKS, injects per-service API keys, applies rate limits, CORS, method allow-lists, body limits and timeouts, and streams requests and responses without buffering.
+The single public entry point in front of the other services. It routes by host and path (prefix or exact), verifies end-user access tokens against the auth service's JWKS, injects per-service API keys, applies rate limits, CORS, method allow-lists, body limits and timeouts, and streams requests and responses without buffering.
 
 Runtime dependencies: `fastify`, `jose`. No database; the only file written at runtime is `DATA_DIR/breakers.json` (circuit breaker states). The folder is self-contained: copy it to any host with Node 22 and run.
 
@@ -52,13 +52,14 @@ npm run typecheck
 
 ## Routes
 
-`routes.json` is validated at startup; a bad file stops the process with the exact problem. The longest `pathPrefix` wins; a route with `host` beats one without for the same prefix.
+`routes.json` is validated at startup; a bad file stops the process with the exact problem. An `exact` route beats every prefix route, then the longest `pathPrefix` wins; a route with `host` beats one without for the same path. The path (and host) alone choose the route: a method the chosen route does not list answers `405`, a broader route is not tried.
 
 | Field | Meaning |
 |---|---|
 | `id` | Lower-case identifier used in logs and metrics. |
 | `host` | Optional exact host (no port; an IPv6 literal keeps its brackets, `[::1]`). Lets one gateway front several domains. |
-| `pathPrefix` | `/api/media/` matches `/api/media` and `/api/media/...`; `/` matches everything. |
+| `pathPrefix` | `/api/media/` matches `/api/media` and `/api/media/...`; `/` matches everything. Letters, digits, `-`, `.`, `_`, `~` and single slashes only (these characters have one spelling in a request, see "Security notes"); letter case is significant. `/a` and `/a/` are the same prefix and may not both be used. |
+| `exact` | `true`: only the path `pathPrefix` itself matches, byte for byte. No children, and `/a` does not match `/a/` (nor the reverse). The query does not take part. Everything else works as on a prefix route: `stripPrefix` (stripping the whole path forwards `/`), `methods`, `retry`, `websocket`, `host`. Refused at load on the gateway's own endpoints and when two exact routes share host and path. Default `false`. See [examples/routes-file.md](examples/routes-file.md). |
 | `stripPrefix` | Removed from the path before forwarding. Must be `pathPrefix` itself or end at a `/` boundary inside it (`/api/med` is refused for `/api/media/`). |
 | `upstreams` | One or more origins, `https://host:port` (`http://` only with `ALLOW_INSECURE_URLS=true`, the local-install exception). Round-robin; an origin that refuses connections is skipped for `UPSTREAM_COOLDOWN_MS`. An entry may also be `{ "url": "https://…", "tls": { "ca", "cert", "key", "servername", "rejectUnauthorized" } }` for an upstream with its own CA or a client certificate (mutual TLS): `ca`/`cert`/`key` are PEM file paths read at startup and again on every `SIGHUP`; `cert` and `key` go together; `rejectUnauthorized: false` is refused unless `ALLOW_INSECURE_URLS=true`. See [examples/upstream-tls.md](examples/upstream-tls.md). |
 | `methods` | Allow-list; anything else gets `405`. |
@@ -166,8 +167,8 @@ no change.
 ## Security notes
 
 - Secrets never live in `routes.json`; it only names environment variables, so the file can be versioned.
-- Paths are checked before route matching: a `.` or `..` segment, an encoded dot, slash or backslash (`%2e`, `%2f`, `%5c`, any case) or a literal backslash answers `400 INVALID_PATH` and is never forwarded. This keeps a route's prefix a real boundary even when the upstream would normalise such paths, which matters most for routes that inject a service key.
-- Routes with `injectApiKey` and `auth: "none"` hand the service key to anonymous traffic. Use them only for endpoints designed for that (login, registration, public downloads) and constrain `methods` and `rateLimit`.
+- Paths are checked before route matching, on requests and WebSocket handshakes: a `.` or `..` segment, an empty segment (`//`), a literal backslash or `#`, malformed percent-encoding, an encoded slash or backslash (`%2f`, `%5c`), or an encoded letter, digit, `-`, `.`, `_` or `~` (`%75sers` is `users` to the upstream; `%2e` is a dot), in either case of the hex digits, answers `400 INVALID_PATH` and is never forwarded; so does a request target that is not an absolute path. Every remaining path has one spelling, so the path the table matched is the path the upstream resolves: a route stays a real boundary, and a narrow route cannot be skipped by writing its path differently to fall through to a broader one. Letter case is not folded: put no broader route over a narrow one in front of an upstream that ignores case.
+- Routes with `injectApiKey` and `auth: "none"` hand the service key to anonymous traffic. Use them only for endpoints designed for that (login, registration, public downloads), name single endpoints with `exact: true` and constrain `methods` and `rateLimit`.
 - Request bodies are streamed, never buffered; limits are enforced while streaming so an oversized upload is cut, not stored.
 - The local limiter's table is capped at 100,000 clients (expired entries first, then the oldest), so an address flood cannot exhaust memory. Rate limiting and cooldown state are per process. Behind a TCP balancer with several gateway instances, limits apply per instance.
 - Metrics token compared in constant time. `Authorization` and `Cookie` are redacted from logs.

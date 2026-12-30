@@ -4,7 +4,7 @@ Scenario-driven walkthroughs of every feature. The gateway itself has no API key
 
 | Example | Shows |
 |---|---|
-| [Writing routes.json](routes-file.md) | Prefix and host matching, prefix stripping, several upstreams, validation errors |
+| [Writing routes.json](routes-file.md) | Prefix, exact and host matching, prefix stripping, several upstreams, validation errors |
 | [Public route with an injected service key](public-route-with-injected-key.md) | Login/registration through the gateway; the browser never sees the auth key |
 | [User-authenticated route](user-authenticated-route.md) | JWT verified against auth's JWKS, `X-User-*` headers, media uploads by end users |
 | [CORS](cors.md) | Preflights answered at the edge, per-route origins |

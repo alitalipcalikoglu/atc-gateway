@@ -240,7 +240,7 @@ test('/v1/info reports identity, capabilities and null schemaVersion/serviceCore
     service: 'atc-gateway',
     version: PACKAGE_VERSION,
     apiVersion: 'v1',
-    capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence'],
+    capabilities: ['jwt-auth', 'rate-limit-policy', 'upstream-health-tracking', 'geo-headers', 'cors', 'trace-propagation', 'denial-audit', 'header-rewrite', 'retry-budget', 'websocket', 'upstream-tls', 'route-concurrency', 'breaker-persistence', 'exact-routes'],
     schemaVersion: null,
     serviceCore: null,
     routesRevision: null,
@@ -266,7 +266,6 @@ test('rejects dot segments and encoded dots, slashes and backslashes before rout
   const ok = /** @type {{ status: number, body: string }} */ (await raw('/files/abc.v2/original?x=../y'));
   assert.equal(ok.status, 200, 'a dot inside a segment and dots in the query are fine');
   assert.equal(JSON.parse(ok.body).url, '/files/abc.v2/original?x=../y');
-  assert.equal(GatewayApi.unsafePath('/a/b..c/d'), false);
 });
 
 test('RateLimiter: the bucket table is capped, expired entries go first and a flood cannot grow it without bound', async () => {

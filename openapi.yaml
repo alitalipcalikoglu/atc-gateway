@@ -4,22 +4,25 @@ info:
   version: "1.1.0"
   description: >-
     The single public entry point in front of the other atc-web services. It matches routes by
-    host and path prefix against a deployment-configured routes.json, then verifies end-user
+    host and path (prefix or exact) against a deployment-configured routes.json, then verifies end-user
     access tokens, applies rate limits, CORS and security headers, and streams requests and
     responses to the matched upstream. This document covers only gateway's own five endpoints
     (health, readiness, info, metrics and the proxy dispatcher) — see x-gateway-proxy-note below
     for how proxied traffic is documented.
 x-gateway-proxy-note: >-
   Beyond the endpoints below, gateway reverse-proxies a deployment-configured set of routes read
-  from routes.json at startup (id, host, pathPrefix, stripPrefix, upstreams, methods, auth,
+  from routes.json at startup (id, host, pathPrefix, exact, stripPrefix, upstreams, methods, auth,
   injectApiKey, cors, rateLimit, bodyLimit, timeoutMs, healthPath, policy, geo, failFast, headers,
   retry, websocket, maxConcurrent; an upstream may carry its own tls options). That route set is
   deployment configuration, not a fixed source-level contract — the actual proxied paths and
   methods differ per environment and are not enumerated as OpenAPI paths in this document. Each
   proxied route's own request/response contract lives in the target service's own openapi.yaml.
-  Before any route is matched, a path (query excluded) with a `.` or `..` segment, an encoded dot,
-  slash or backslash (`%2e`, `%2f`, `%5c`, any case) or a literal backslash is answered with
-  `400 { error: { code: INVALID_PATH } }` and never forwarded; no route sees it. Routes with
+  Before any route is matched, a path (query excluded) with a `.` or `..` segment, an empty segment
+  (`//`), a literal backslash or `#`, malformed percent-encoding, an encoded slash or backslash, or
+  an encoded letter, digit, `-`, `.`, `_` or `~`, and a request target that is not an absolute path,
+  is answered with `400 { error: { code: INVALID_PATH } }` and never forwarded; no route sees it. A
+  route with `exact: true` matches its `pathPrefix` byte for byte (no children, no trailing slash)
+  and goes before every prefix route. Routes with
   `websocket: true` also accept WebSocket handshakes (`GET` with `Upgrade: websocket`): the gateway
   answers `101 Switching Protocols` relayed from the upstream, or one of the JSON errors below as a
   plain HTTP response (`400 WEBSOCKET_NOT_ENABLED`, `403 ORIGIN_NOT_ALLOWED`, `503 SHUTTING_DOWN`
@@ -241,7 +244,7 @@ components:
             deployment — that depends on routes.json and the RATELIMIT_/GEO_ environment variables.
           items:
             type: string
-          example: [jwt-auth, rate-limit-policy, upstream-health-tracking, geo-headers, cors, trace-propagation, denial-audit, header-rewrite, retry-budget, websocket, upstream-tls, route-concurrency, breaker-persistence]
+          example: [jwt-auth, rate-limit-policy, upstream-health-tracking, geo-headers, cors, trace-propagation, denial-audit, header-rewrite, retry-budget, websocket, upstream-tls, route-concurrency, breaker-persistence, exact-routes]
         schemaVersion:
           type: "null"
           description: Always null — gateway has no database and no versioned schema.

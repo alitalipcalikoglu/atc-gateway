@@ -1,3 +1,5 @@
+import { ProxyChain } from './proxy-chain.js';
+
 export class ConfigError extends Error {
   /** @param {string} message */
   constructor(message) {
@@ -13,7 +15,7 @@ export class Config {
     this.port = v.port;
     this.host = v.host;
     this.logLevel = v.logLevel;
-    this.trustProxy = v.trustProxy;
+    this.trustProxyHops = v.trustProxyHops;
     this.tls = v.tls;
     this.routesFile = v.routesFile;
     this.rateLimitMax = v.rateLimitMax;
@@ -71,7 +73,7 @@ export class Config {
       port: r.port('PORT', 3000),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: Config.#logLevel(r.optional('LOG_LEVEL') || 'info'),
-      trustProxy: r.boolean('TRUST_PROXY', false),
+      trustProxyHops: Config.#trustProxyHops(r),
       tls: certPath ? { certPath, keyPath } : null,
       routesFile: r.optional('ROUTES_FILE') || './routes.json',
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 300, { min: 1 }),
@@ -102,6 +104,17 @@ export class Config {
       serverName,
     });
   }
+
+  /**
+   * `TRUST_PROXY_HOPS`: how many reverse proxies stand in front of the gateway (see {@link ProxyChain}),
+   * the same variable, meaning and error as in every other service (core's `parseTrustProxyHops`).
+   * @param {EnvReader} r
+   */
+  static #trustProxyHops(r) {
+    if (r.optional('TRUST_PROXY') !== '') throw new ConfigError('TRUST_PROXY is no longer supported: remove it and set TRUST_PROXY_HOPS to the number of reverse proxies in front of this service (0 = none)');
+    return r.integer('TRUST_PROXY_HOPS', 0, { min: 0, max: ProxyChain.MAX_HOPS });
+  }
+
   /**
    * `<PREFIX>_URL` + `<PREFIX>_API_KEY`: both or neither. Empty = the integration is off.
    * @template T

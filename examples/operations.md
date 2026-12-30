@@ -56,7 +56,15 @@ TLS_KEY_PATH=/etc/letsencrypt/live/api.example.com/privkey.pem
 
 HSTS (`max-age=31536000; includeSubDomains`) is sent automatically; set `HSTS_MAX_AGE=0` to disable. Upstream connections stay plain HTTP on the private network, or `https://` origins if the services run with their own certificates.
 
-Behind a CDN or another TLS terminator: leave TLS off, set `TRUST_PROXY=true`.
+Behind a CDN or another TLS terminator: leave TLS off and set `TRUST_PROXY_HOPS` to the number of proxies that append to `X-Forwarded-For`.
+
+| In front of the gateway | `TRUST_PROXY_HOPS` here | in the services behind it |
+|---|---|---|
+| nothing | `0` | `1` |
+| nginx, or a CDN | `1` | `2` |
+| a CDN, then a load balancer | `2` | `3` |
+
+`X-Forwarded-For: 6.6.6.6, 203.0.113.9` with one hop means the client is `203.0.113.9`; `6.6.6.6` is what the client wrote, is ignored and is not passed on. A request with fewer entries than hops did not come through the chain: its forwarding headers are dropped and the socket address counts. The proxies must set `X-Forwarded-Proto` and `X-Forwarded-Host` themselves, and the gateway's port must be reachable through them only. The former `TRUST_PROXY` stops the start with an error that names the new variable.
 
 ## Process manager
 

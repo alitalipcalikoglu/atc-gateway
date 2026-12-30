@@ -23,7 +23,7 @@ export class ProxyError extends Error {
 
 /** Headers that must not travel end to end (RFC 9110 §7.6.1) plus ones the gateway owns. */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection']);
-const STRIP_FROM_CLIENT = new Set(['host', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-real-ip', 'x-client-ip', 'x-client-user-agent', 'via', 'expect']);
+const STRIP_FROM_CLIENT = new Set(['host', 'forwarded', 'x-real-ip', 'x-client-ip', 'x-client-user-agent', 'via', 'expect']);
 const STRIP_FROM_UPSTREAM = new Set(['server', 'x-powered-by']);
 const BODYLESS_STATUS = new Set([204, 205, 304]);
 
@@ -72,14 +72,14 @@ export class Proxy {
     const out = {};
     const connectionTokens = new Set((request.headers.connection ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
     for (const [k, v] of Object.entries(request.headers)) {
-      if (v === undefined || HOP_BY_HOP.has(k) || STRIP_FROM_CLIENT.has(k) || connectionTokens.has(k) || k.startsWith('x-user-') || k.startsWith('x-geo-')) continue;
+      if (v === undefined || HOP_BY_HOP.has(k) || STRIP_FROM_CLIENT.has(k) || connectionTokens.has(k) || k.startsWith('x-forwarded-') || k.startsWith('x-user-') || k.startsWith('x-geo-')) continue;
       if (k === 'authorization' && (route.injectApiKey || route.auth === 'user')) continue;
       out[k] = v;
     }
     const proto = request.protocol;
     out.host = upstream.url.host;
-    // With TRUST_PROXY the inbound chain is kept (client first, the hop we saw last); without it the
-    // header is rebuilt from the socket, so a client cannot forge an earlier hop.
+    // The entries our own proxies appended plus the hop we saw (client first), so an upstream finds the
+    // client with TRUST_PROXY_HOPS = ours + 1; nothing a client wrote into the header is passed on.
     out['x-forwarded-for'] = request.ips ? [...request.ips].reverse().join(', ') : request.ip;
     out['x-forwarded-proto'] = proto;
     out['x-forwarded-host'] = request.hostname;

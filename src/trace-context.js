@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
  * W3C Trace Context (`traceparent` header, https://www.w3.org/TR/trace-context/): the minimum
  * this gateway needs to correlate one client request across every service it touches, without
  * pulling in a tracing SDK. A trust boundary applies: an inbound header is honoured only when the
- * gateway is told it sits behind something that sets it faithfully (`TRUST_PROXY=true`); anyone
+ * gateway is told it sits behind something that sets it faithfully (`TRUST_PROXY_HOPS` above 0); anyone
  * else's header is discarded and a fresh trace is started, exactly like inbound `X-Request-Id`.
  */
 export class TraceContext {

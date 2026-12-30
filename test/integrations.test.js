@@ -4,6 +4,7 @@ import { after, before, test } from 'node:test';
 import { GatewayApi } from '../src/http/gateway-api.js';
 import { GeoClient } from '../src/geo-client.js';
 import { RateLimitClient } from '../src/rate-limit-client.js';
+import { JwtError } from '../src/jwt-verifier.js';
 import { RouteTable } from '../src/route-table.js';
 import { Application } from '../src/application.js';
 import { Config, ConfigError } from '../src/config.js';
@@ -39,10 +40,17 @@ before(async () => {
   await Promise.all([listen(echo), listen(ratelimit), listen(geo)]);
   const doc = /** @type {any} */ (routesDoc({ api: origin(echo), files: origin(echo), auth: origin(echo) }));
   doc.routes.push({ id: 'open', pathPrefix: '/open/', upstreams: [origin(echo)], policy: { name: 'api', subject: 'ip', failOpen: true }, geo: true });
-  doc.routes.push({ id: 'closed', pathPrefix: '/closed/', upstreams: [origin(echo)], policy: { name: 'login', subject: 'key', cost: 2, failOpen: false } });
+  doc.routes.push({ id: 'closed', pathPrefix: '/closed/', upstreams: [origin(echo)], policy: { name: 'login', cost: 2, failOpen: false } });
+  doc.routes.push({ id: 'session', pathPrefix: '/session/', upstreams: [origin(echo)], auth: 'user', policy: { name: 'api', subject: 'key', failOpen: true } });
+  doc.routes.push({ id: 'person', pathPrefix: '/person/', upstreams: [origin(echo)], auth: 'user', policy: { name: 'api', subject: 'user', failOpen: true } });
   const config = testConfig({ RATELIMIT_URL: origin(ratelimit), RATELIMIT_API_KEY: 'r'.repeat(40), GEO_URL: origin(geo), GEO_API_KEY: 'g'.repeat(40), GEO_CACHE_SEC: '600', METRICS_TOKEN: 'm'.repeat(40) });
   const routes = RouteTable.parse(doc, routesEnv);
-  app = await new GatewayApi({ config, routes, jwt: null, logger: silentLog, policies: new RateLimitClient(/** @type {any} */ (config.ratelimit)), geo: new GeoClient(/** @type {any} */ (config.geo)) }).build();
+  // Tokens read `<session>.<serial>`: a refresh changes the serial, not the session.
+  const jwt = /** @type {any} */ ({ verify: async (/** @type {string} */ t) => {
+    if (!/^s\d\.\d$/.test(t)) throw new JwtError('INVALID', 'token invalid');
+    return { sub: 'u1', sid: t.split('.')[0], email: '', email_verified: true };
+  } });
+  app = await new GatewayApi({ config, routes, jwt, logger: silentLog, policies: new RateLimitClient(/** @type {any} */ (config.ratelimit)), geo: new GeoClient(/** @type {any} */ (config.geo)) }).build();
   await app.ready();
 });
 after(async () => { await app.close(); echo.close(); ratelimit.close(); geo.close(); });
@@ -60,6 +68,8 @@ test('config: integrations need both variables; routes need the integration', ()
   assert.throws(() => RouteTable.parse(doc, routesEnv), /policy name/);
   doc.routes.at(-1).policy = { name: 'api', subject: 'user', failOpen: true };
   assert.throws(() => RouteTable.parse(doc, routesEnv), /needs auth "user"/);
+  doc.routes.at(-1).policy = { name: 'api', subject: 'key', failOpen: true };
+  assert.throws(() => RouteTable.parse(doc, routesEnv), /subject "key" needs auth "user"/, 'an unverified credential is no subject');
   doc.routes.at(-1).policy = { name: 'api', subject: 'ip', failOpen: 'yes' };
   assert.throws(() => RouteTable.parse(doc, routesEnv), /must be true or false/);
   doc.routes.at(-1).policy = { name: 'api', subject: 'ip' };
@@ -86,9 +96,18 @@ test('policy: checks the ratelimit service per subject, sets RateLimit-* headers
   rlMode = 'allow';
   res = await app.inject({ url: '/closed/x', headers: { authorization: 'Bearer client-token-1' } });
   assert.equal(res.statusCode, 200);
-  assert.deepEqual([checks.at(-1)?.policy, checks.at(-1)?.cost, checks.at(-1)?.subject.startsWith('key:'), checks.at(-1)?.subject.includes('client-token')], ['login', 2, true, false], 'bearer tokens are hashed');
-  res = await app.inject({ url: '/closed/x' });
-  assert.equal(checks.at(-1)?.subject, 'ip:127.0.0.1', 'no token falls back to the IP');
+  assert.deepEqual([checks.at(-1)?.policy, checks.at(-1)?.cost, checks.at(-1)?.subject], ['login', 2, 'ip:127.0.0.1'], 'a bearer value nobody verified changes nothing');
+});
+
+test('policy subjects "user" and "key": counted by the verified token only; a refreshed or made-up token is no new budget', async () => {
+  rlMode = 'allow'; checks.length = 0;
+  for (const token of ['s1.1', 's1.2', 's2.1']) {
+    for (const url of ['/session/x', '/person/x']) assert.equal((await app.inject({ url, headers: { authorization: `Bearer ${token}` } })).statusCode, 200);
+  }
+  assert.deepEqual(checks.map((c) => c.subject), ['key:s1', 'user:u1', 'key:s1', 'user:u1', 'key:s2', 'user:u1']);
+  checks.length = 0;
+  for (const authorization of ['Bearer random-1', 'Bearer random-2', '']) assert.equal((await app.inject({ url: '/session/x', headers: { authorization } })).statusCode, 401);
+  assert.equal(checks.length, 0, 'an unverified token never reaches the ratelimit service');
 });
 
 test('policy: unavailable service fails open or closed per route; unknown policy counts as unavailable', async () => {

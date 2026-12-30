@@ -162,7 +162,7 @@ the full target vocabulary and what is still missing (`service`, `version`, `spa
 
 The only service that implements the `X-Request-Id` trust boundary and `traceparent` propagation
 described in [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md): both are honoured only when
-`TRUST_PROXY=true`, generated fresh otherwise, and forwarded to whichever upstream handles the
+`TRUST_PROXY_HOPS` is above 0, generated fresh otherwise, and forwarded to whichever upstream handles the
 request. Both are echoed back to the caller on the response.
 
 ## Security model
@@ -170,7 +170,10 @@ request. Both are echoed back to the caller on the response.
 No inbound API key (public edge). `Authorization` from the client is dropped whenever a route
 injects its own key or requires `auth: "user"`, so a service key or another user's token can never
 leak through. `X-User-*`, `X-Client-IP`, `X-Forwarded-*`, `X-Real-IP` and `X-Geo-*` sent by a client
-are always stripped and replaced with gateway-asserted values, regardless of `TRUST_PROXY`. `JWT`
+are always stripped and replaced with gateway-asserted values, regardless of `TRUST_PROXY_HOPS`. The client
+address behind proxies is the entry the outermost trusted one appended; what a client wrote before it is
+neither used nor forwarded. A policy counts the address or the verified token (`user`, `key`), never a bearer
+value nobody checked. `JWT`
 verification is via JWKS (`kid`-based key selection); rotation is auth's responsibility (it can
 serve a previous key alongside the current one). `METRICS_TOKEN` compared in constant time.
 `injectApiKey` secrets and `METRICS_TOKEN` have no rotation mechanism of their own (change the env

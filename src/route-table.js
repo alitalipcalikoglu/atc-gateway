@@ -264,7 +264,8 @@ export class RouteTable {
     if (!/^[a-z0-9]+([.\-_][a-z0-9]+)*$/.test(name)) throw new ConfigError(`${where}.name must be a ratelimit policy name (lower-case segments)`);
     const subject = o.subject === undefined ? 'ip' : v.string(o.subject, `${where}.subject`, 2, 4);
     if (subject !== 'ip' && subject !== 'user' && subject !== 'key') throw new ConfigError(`${where}.subject must be "ip", "user" or "key"`);
-    if (subject === 'user' && auth !== 'user') throw new ConfigError(`${where}.subject "user" needs auth "user" on the route`);
+    // Without verified credentials a "key" would be whatever the client sends: a new value, a new budget.
+    if (subject !== 'ip' && auth !== 'user') throw new ConfigError(`${where}.subject "${subject}" needs auth "user" on the route`);
     if (o.failOpen === undefined || o.failOpen === null) throw new ConfigError(`${where}.failOpen is required when policy is set (no default — decide explicitly per route)`);
     return { name, subject: /** @type {'ip'|'user'|'key'} */ (subject), cost: o.cost === undefined || o.cost === null ? 1 : v.integer(o.cost, `${where}.cost`, 1), failOpen: v.boolean(o.failOpen, `${where}.failOpen`) };
   }

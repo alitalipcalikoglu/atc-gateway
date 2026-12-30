@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { JwtError } from '../jwt-verifier.js';
 import { RateLimitUnavailable } from '../rate-limit-client.js';
 import { Metrics } from '../metrics.js';
+import { ProxyChain } from '../proxy-chain.js';
 import { TraceContext } from '../trace-context.js';
 import { BreakerStore } from '../breaker-store.js';
 import { Proxy, ProxyError } from '../proxy.js';
@@ -139,14 +140,19 @@ export class GatewayApi {
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
       loggerInstance: this.logger,
       logger: this.logger ? undefined : { level: config.logLevel, redact: ['req.headers.authorization', 'req.headers.cookie'] },
-      trustProxy: config.trustProxy,
+      trustProxy: ProxyChain.trustProxy(config.trustProxyHops),
       disableRequestLogging: true,
       requestIdHeader: false,
       // Only when the gateway is told it sits behind something that sets these faithfully
-      // (TRUST_PROXY=true, same flag Fastify itself uses for X-Forwarded-*) is an inbound
+      // (TRUST_PROXY_HOPS above 0, the same setting that decides X-Forwarded-*) is an inbound
       // X-Request-Id honoured; anyone else's request id is discarded and a fresh one generated,
       // exactly as for X-Forwarded-For today. Same trust boundary applies to `traceparent` below.
-      genReqId: (req) => GatewayApi.#inboundRequestId(req.headers['x-request-id'], config.trustProxy) ?? randomUUID(),
+      // The id is generated before anything else looks at a request, so its forwarding headers are cut
+      // down to what our proxies wrote here.
+      genReqId: (req) => {
+        ProxyChain.normalize(req.headers, config.trustProxyHops);
+        return GatewayApi.#inboundRequestId(req.headers['x-request-id'], config.trustProxyHops > 0) ?? randomUUID();
+      },
       bodyLimit: Number.MAX_SAFE_INTEGER, // bodies are streamed and limited by the proxy, never buffered
       exposeHeadRoutes: false,
     });
@@ -154,7 +160,7 @@ export class GatewayApi {
     app.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
     app.decorateRequest('trace', /** @type {any} */ (null));
     app.addHook('onRequest', async (request) => {
-      request.trace = TraceContext.forRequest(/** @type {string|undefined} */ (request.headers.traceparent), config.trustProxy);
+      request.trace = TraceContext.forRequest(/** @type {string|undefined} */ (request.headers.traceparent), config.trustProxyHops > 0);
     });
     app.setErrorHandler(this.#errorHandler);
     app.addHook('onSend', async (_request, reply) => this.#securityHeaders(reply));
@@ -431,7 +437,7 @@ export class GatewayApi {
     }
 
     if (route.policy && this.policies) {
-      const subject = GatewayApi.#subject(route.policy.subject, request, extra['x-user-id']);
+      const subject = GatewayApi.#subject(route.policy.subject, request, extra);
       try {
         const d = await this.policies.check({ policy: route.policy.name, subject, cost: route.policy.cost }, { 'x-request-id': request.id, traceparent: request.trace.toString() });
         headers['ratelimit-limit'] = String(d.limit);
@@ -523,23 +529,26 @@ export class GatewayApi {
 
   /**
    * The {@link import('../types.js').EdgeRequest} view of a raw handshake, under the same
-   * TRUST_PROXY rules Fastify applies to plain requests (client address, protocol, host, request id).
+   * TRUST_PROXY_HOPS rules Fastify applies to plain requests (client address, protocol, host, request id).
    * @param {import('node:http').IncomingMessage} raw
    * @param {import('node:stream').Duplex} socket
    * @returns {import('../types.js').EdgeRequest}
    */
   #edgeRequest(raw, socket) {
-    const trusted = this.config.trustProxy;
-    const first = (/** @type {string|string[]|undefined} */ h) => String(Array.isArray(h) ? h[0] : (h ?? '')).split(',')[0].trim();
+    const hops = this.config.trustProxyHops;
+    const trusted = hops > 0;
+    ProxyChain.normalize(raw.headers, hops);
+    // The nearest proxy's value, as Fastify reads a list in these headers.
+    const last = (/** @type {string|string[]|undefined} */ h) => String(h ?? '').split(',').at(-1)?.trim() ?? '';
     const remote = /** @type {import('node:net').Socket} */ (socket).remoteAddress ?? '';
-    const chain = trusted ? String(raw.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const chain = ProxyChain.trusted(raw.headers['x-forwarded-for'], hops) ?? [];
     const encrypted = Boolean(/** @type {import('node:tls').TLSSocket} */ (socket).encrypted);
-    const host = (trusted && first(raw.headers['x-forwarded-host'])) || String(raw.headers.host ?? '');
+    const host = (trusted && last(raw.headers['x-forwarded-host'])) || String(raw.headers.host ?? '');
     return {
       headers: raw.headers,
       ip: chain[0] ?? remote,
       ips: trusted ? [remote, ...[...chain].reverse()] : undefined,
-      protocol: (trusted && first(raw.headers['x-forwarded-proto'])) || (encrypted ? 'https' : 'http'),
+      protocol: (trusted && last(raw.headers['x-forwarded-proto'])) || (encrypted ? 'https' : 'http'),
       hostname: RouteTable.hostOf(host),
       id: GatewayApi.#inboundRequestId(raw.headers['x-request-id'], trusted) ?? randomUUID(),
       method: raw.method ?? 'GET',
@@ -563,19 +572,16 @@ export class GatewayApi {
   }
 
   /**
-   * The string the policy counts: the client IP, the authenticated user id, or a hash of the
-   * client's bearer token (so third-party API keys are limited without being stored anywhere).
+   * The string the policy counts: the client IP, the authenticated user id, or the session of the
+   * verified token (stable across refreshes, so a new token is not a new budget). Never anything the
+   * client chose: `user` and `key` exist only on routes that verify the token (RouteTable).
    * @param {'ip'|'user'|'key'} kind
    * @param {import('../types.js').EdgeRequest} request
-   * @param {string|undefined} userId
+   * @param {Record<string, string>} identity  The verified token's headers, see `#admit`.
    */
-  static #subject(kind, request, userId) {
-    if (kind === 'user' && userId) return `user:${userId}`;
-    if (kind === 'key') {
-      const header = request.headers.authorization ?? '';
-      const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-      if (token) return `key:${createHash('sha256').update(token).digest('hex').slice(0, 24)}`;
-    }
+  static #subject(kind, request, identity) {
+    if (kind === 'user') return `user:${identity['x-user-id']}`;
+    if (kind === 'key') return `key:${identity['x-user-session']}`;
     return `ip:${request.ip}`;
   }
 

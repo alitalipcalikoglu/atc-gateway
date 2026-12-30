@@ -337,7 +337,7 @@ test('startup warning: does not fire for a user-authenticated route, a non-ip su
   const { log, calls } = capturingLog();
   const doc = /** @type {any} */ (routesDoc({}));
   doc.routes.push({ id: 'user-route', pathPrefix: '/u/', upstreams: ['http://127.0.0.1:1'], auth: 'user', policy: { name: 'api', subject: 'user', failOpen: true } });
-  doc.routes.push({ id: 'key-route', pathPrefix: '/k/', upstreams: ['http://127.0.0.1:1'], policy: { name: 'api', subject: 'key', failOpen: true } });
+  doc.routes.push({ id: 'key-route', pathPrefix: '/k/', upstreams: ['http://127.0.0.1:1'], auth: 'user', policy: { name: 'api', subject: 'key', failOpen: true } });
   doc.routes.push({ id: 'closed-route', pathPrefix: '/c/', upstreams: ['http://127.0.0.1:1'], policy: { name: 'api', subject: 'ip', failOpen: false } });
   const routes = RouteTable.parse(doc, routesEnv);
   const config = testConfig({ RATELIMIT_URL: 'http://127.0.0.1:1', RATELIMIT_API_KEY: 'r'.repeat(40) });

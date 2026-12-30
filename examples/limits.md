@@ -17,7 +17,7 @@ Retry-After: 37
 { "error": { "code": "RATE_LIMITED", "message": "too many requests" } }
 ```
 
-Counters are per gateway process and reset on a fixed one-minute window. Behind a CDN or load balancer set `TRUST_PROXY=true` so the client IP comes from `X-Forwarded-For`; otherwise every user shares the balancer's address and one limit.
+Counters are per gateway process and reset on a fixed one-minute window. Behind a CDN or load balancer set `TRUST_PROXY_HOPS` to the number of proxies (`1` for one) so the client IP is the entry the outermost of them appended to `X-Forwarded-For`; with `0` every user shares the balancer's address and one limit. Entries a client writes in front of the chain are ignored, so they do not open a new limit.
 
 ## Body limit
 

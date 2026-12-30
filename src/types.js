@@ -5,7 +5,7 @@
  * @property {number} port
  * @property {string} host
  * @property {string} logLevel
- * @property {boolean} trustProxy
+ * @property {number} trustProxyHops         Reverse proxies in front of the gateway (`TRUST_PROXY_HOPS`); 0 = none.
  * @property {{ certPath: string, keyPath: string }|null} tls
  * @property {string} routesFile
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} ratelimit   Ratelimit service for route policies; null = off.
@@ -83,7 +83,7 @@
  * @typedef {object} EdgeRequest
  * @property {import('node:http').IncomingHttpHeaders} headers
  * @property {string} ip
- * @property {string[]} [ips]
+ * @property {string[]} [ips]              Socket address first, client last; only with trusted proxies.
  * @property {string} protocol
  * @property {string} hostname
  * @property {string} id
@@ -95,7 +95,7 @@
 /**
  * @typedef {object} RoutePolicy
  * @property {string} name                 Policy name in the ratelimit service.
- * @property {'ip'|'user'|'key'} subject   What is limited: client IP, authenticated user id, or the client's bearer token (hashed).
+ * @property {'ip'|'user'|'key'} subject   What is limited: client IP, authenticated user id, or the verified token's session; `user` and `key` need `auth: "user"`.
  * @property {number} cost
  * @property {boolean} failOpen            Let the request through when the ratelimit service is unavailable.
  */

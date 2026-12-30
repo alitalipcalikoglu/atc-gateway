@@ -18,6 +18,13 @@ test('Config defaults and validation', () => {
   }
 });
 
+test('TRUST_PROXY_HOPS is a hop count from 0 to 10; a leftover TRUST_PROXY stops the start and names it', () => {
+  assert.equal(testConfig().trustProxyHops, 0);
+  assert.equal(testConfig({ TRUST_PROXY_HOPS: '2' }).trustProxyHops, 2);
+  for (const bad of ['-1', '11', 'true', '1.5']) assert.throws(() => testConfig({ TRUST_PROXY_HOPS: bad }), (e) => e instanceof ConfigError && /TRUST_PROXY_HOPS/.test(e.message), bad);
+  for (const old of ['true', 'false', '1']) assert.throws(() => testConfig({ TRUST_PROXY: old, TRUST_PROXY_HOPS: '1' }), (e) => e instanceof ConfigError && /TRUST_PROXY_HOPS/.test(e.message), old);
+});
+
 test('RouteTable parses, resolves secrets, orders by specificity and matches', () => {
   const t = testRoutes({ api: 'http://10.0.0.5:3003/' });
   assert.deepEqual(t.routes.map((r) => r.id), ['media-api', 'auth-api', 'files', 'site'], 'longest prefix first');

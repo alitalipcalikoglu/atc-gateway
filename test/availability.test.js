@@ -145,7 +145,7 @@ test('breaker: a WebSocket client that leaves during the handshake probe hands t
   assert.equal(u.state, 'open', 'due for the next probe, not stuck half-open');
 
   let written = '';
-  const socket = /** @type {any} */ ({ destroyed: false, once() {}, off() {}, read() {}, end(/** @type {string} */ s) { written += s; } });
+  const socket = /** @type {any} */ ({ destroyed: false, on() {}, once() {}, off() {}, read() {}, resume() {}, destroy() {}, end(/** @type {string} */ s) { written += s; } });
   const request = /** @type {any} */ ({ headers: {}, ip: '127.0.0.1', protocol: 'http', hostname: 'x', id: 'r1', method: 'GET', url: '/w/x', trace: 'tr' });
   let closed = 0;
   const r = await connected({ request, socket, head: Buffer.alloc(0), route: gw.api.routes.routes[0], pool, extra: { 'x-user-email': 'ş@example.com' }, timeoutMs: 1000 }, { onBreakerTransition() {}, onUpstreamError() {}, onClose() { closed += 1; } });

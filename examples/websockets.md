@@ -54,6 +54,7 @@ An upstream that declines the upgrade (for example `403`) is relayed as is.
 ## Pitfalls
 
 - Browsers cannot set `Authorization` on a WebSocket; such clients need a route without `auth: "user"` and their own token check in the upstream (for example a short-lived ticket in the query string).
-- Shutdown closes every tunnel at once; clients must reconnect.
+- When one end finishes, what it already sent is still delivered to the other end, and the other end may finish its answer. From that moment the tunnel lives 30 s at most; an end that neither reads nor hangs up is then cut.
+- Shutdown closes every tunnel at once, half-closed ones included, and answers a handshake still waiting for its upstream with `503 SHUTTING_DOWN`; clients must reconnect.
 - Tunnels are not retried and do not fail over mid-connection.
 - While any route has `websocket: true`, an `Upgrade: h2c` request to another route gets `400 WEBSOCKET_NOT_ENABLED`.

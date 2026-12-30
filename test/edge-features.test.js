@@ -317,6 +317,7 @@ function wsUpstream(seen) {
     if (req.url?.startsWith('/deny')) return socket.end('HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\nServer: hidden\r\n\r\n');
     socket.on('data', (c) => socket.write(c));
+    socket.on('end', () => socket.end()); // hangs up when the client did, as WebSocket servers do
   });
   return s;
 }

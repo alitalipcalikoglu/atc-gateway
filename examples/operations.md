@@ -39,11 +39,11 @@ Without `METRICS_TOKEN` the endpoint answers `404`.
 One JSON line per request, `msg: "access"`:
 
 ```json
-{ "level": 30, "time": 1758000508791, "msg": "access", "route": "media-user", "method": "PUT", "path": "/api/media/v1/files",
+{ "level": 30, "time": 1758000508791, "msg": "access", "route": "media-user", "method": "PUT", "path": "/api/media/…",
   "status": 201, "durationMs": 17.7, "ip": "203.0.113.9", "upstream": "http://10.0.0.3:3003", "ua": "Mozilla/5.0 …", "reqId": "2b1c…" }
 ```
 
-`reqId` equals the `X-Request-Id` sent to the upstream and returned to the client; grep for it across services. `Authorization` and `Cookie` are never logged.
+`reqId` equals the `X-Request-Id` sent to the upstream and returned to the client; grep for it across services. `path` is the route's `pathPrefix`; of the rest only the platform's generated ids (`fil_…`) are kept and everything else is `…`, because an upstream path may carry a token or an address. A request no route matched is logged as `(no route)`. The query string, `Authorization` and `Cookie` are never logged, and error texts lose URLs, addresses and quoted input. The upstream's own log names the exact route pattern under the same `reqId`.
 
 ## TLS
 

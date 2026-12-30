@@ -54,7 +54,8 @@ error text leaves the process, since the route needs no credentials. Cached 15 s
 ## Graceful shutdown
 
 SIGTERM/SIGINT → `app.close()` (a `preClose` hook first refuses new WebSocket handshakes and closes
-every open tunnel, then Fastify waits for in-flight proxied requests) → stop the health checks and
+every open tunnel, half-closed ones included, and those still waiting for their upstream (`503
+SHUTTING_DOWN`); a refused client that does not hang up is cut after 1 s. Then Fastify waits for in-flight proxied requests) → stop the health checks and
 write pending breaker states (`BreakerStore.flush()`) → `auditClient.drain({
 timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered refusal events with backoff until the
 buffer is empty, the budget is spent or the audit service refuses the key) → `auditClient.close()` (one last request per pending batch,
@@ -159,6 +160,12 @@ connect through last response byte; omitted for a request that never reached a r
 adds a one-off structured log line on every circuit breaker state transition (`route`, `upstream`,
 `from`, `to`) — never per request. See [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md) for
 the full target vocabulary and what is still missing (`service`, `version`, `spanId`).
+
+`path` is the route's `pathPrefix` plus the platform's generated ids; every other segment is `…`, a
+path without a route is `(no route)`, and the query string is never written (`LogFields.path`). Every
+log call passes `LogFields.logMethod`: errors keep type, message, stack, cause and technical fields,
+and their texts lose URLs beyond the host, addresses, bearer tokens and quoted parser input. The rules
+allow what is known to be harmless, so a new route needs no entry.
 
 ## Tracing
 

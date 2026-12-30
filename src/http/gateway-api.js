@@ -13,6 +13,7 @@ import { RetryBudget } from '../retry-budget.js';
 import { RouteTable } from '../route-table.js';
 import { UpstreamPool } from '../upstream-pool.js';
 import { WebSocketProxy } from '../websocket-proxy.js';
+import { LogFields } from '../log-fields.js';
 
 /** @typedef {import('../config.js').Config} Config */
 /** @typedef {import('../types.js').Route} Route */
@@ -145,7 +146,7 @@ export class GatewayApi {
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
       loggerInstance: this.logger,
-      logger: this.logger ? undefined : { level: config.logLevel, redact: ['req.headers.authorization', 'req.headers.cookie'] },
+      logger: this.logger ? undefined : { level: config.logLevel, redact: ['req.headers.authorization', 'req.headers.cookie'], serializers: /** @type {any} */ (LogFields.serializers), hooks: { logMethod: LogFields.logMethod } },
       trustProxy: proxies.trustProxy(),
       disableRequestLogging: true,
       // The framework refuses a path it cannot decode before any handler runs; same answer as RouteTable.pathProblem.
@@ -266,22 +267,22 @@ export class GatewayApi {
   #handle = async (request, reply) => {
     const started = process.hrtime.bigint();
     const path = request.url.split('?')[0];
+    // Never forward a path an upstream could resolve to another one than the table matched: outside
+    // the route's prefix, or under a narrower route whose guards the spelling would skip.
+    const problem = RouteTable.pathProblem(path);
+    const route = problem ? undefined : this.routes.match(request.hostname, path);
     const log = request.log;
     const finish = (/** @type {string} */ routeId, /** @type {number} */ status, /** @type {{ upstream?: string, bytesIn?: number, bytesOut?: number, upstreamMs?: number, aborted?: string, retries?: number }} */ extra = {}) => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       this.metrics.observe(routeId, status, durationMs, extra);
       if (extra.upstreamMs !== undefined) this.metrics.observeUpstreamLatency(routeId, extra.upstreamMs);
-      log.info({ route: routeId, method: request.method, path, status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, retries: extra.retries || undefined, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
+      log.info({ route: routeId, method: request.method, path: LogFields.path(route, path), status, durationMs: Math.round(durationMs * 10) / 10, upstreamMs: extra.upstreamMs !== undefined ? Math.round(extra.upstreamMs * 10) / 10 : undefined, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, retries: extra.retries || undefined, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
     };
 
-    // Never forward a path an upstream could resolve to another one than the table matched: outside
-    // the route's prefix, or under a narrower route whose guards the spelling would skip.
-    const problem = RouteTable.pathProblem(path);
     if (problem) {
       finish('-', 400);
       return reply.code(400).send({ error: { code: 'INVALID_PATH', message: problem } });
     }
-    const route = this.routes.match(request.hostname, path);
     if (!route) {
       this.metrics.gateway.noRoute += 1;
       finish('-', 404);
@@ -487,21 +488,21 @@ export class GatewayApi {
     const request = this.#edgeRequest(raw, socket);
     const log = this.app?.log ?? this.logger;
     const path = request.url.split('?')[0];
+    const problem = RouteTable.pathProblem(path);
+    const route = problem ? undefined : this.routes.match(request.hostname, path);
     /** @param {string} routeId @param {number} status @param {{ upstream?: string, aborted?: string }} [extra] */
     const finish = (routeId, status, extra = {}) => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       this.metrics.observe(routeId, status, durationMs);
-      log?.info({ route: routeId, method: request.method, path, status, websocket: true, durationMs: Math.round(durationMs * 10) / 10, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
+      log?.info({ route: routeId, method: request.method, path: LogFields.path(route, path), status, websocket: true, durationMs: Math.round(durationMs * 10) / 10, ip: request.ip, upstream: extra.upstream, aborted: extra.aborted, ua: request.headers['user-agent'], reqId: request.id, traceId: request.trace.traceId }, 'access');
     };
     /** @param {string} routeId @param {number} status @param {string} code @param {string} message @param {Record<string, string>} [headers] */
     const refuse = (routeId, status, code, message, headers = {}) => {
       finish(routeId, status);
-      WebSocketProxy.refuse(socket, status, { code, message }, { ...headers, 'x-request-id': request.id, server: this.config.serverName, 'x-content-type-options': 'nosniff' });
+      this.ws.refuse(socket, status, { code, message }, { ...headers, 'x-request-id': request.id, server: this.config.serverName, 'x-content-type-options': 'nosniff' });
     };
     if (this.closing) return refuse('-', 503, 'SHUTTING_DOWN', 'the gateway is shutting down');
-    const problem = RouteTable.pathProblem(path);
     if (problem) return refuse('-', 400, 'INVALID_PATH', problem);
-    const route = this.routes.match(request.hostname, path);
     if (!route) {
       this.metrics.gateway.noRoute += 1;
       return refuse('-', 404, 'NOT_FOUND', 'no route');

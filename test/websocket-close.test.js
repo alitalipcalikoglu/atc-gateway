@@ -39,9 +39,10 @@ async function tunnel(t, onUpgrade) {
 
 /** Resolves once `check` holds. @param {() => boolean} check @param {string} what */
 async function until(check, what) {
-  for (let i = 0; !check(); i++) {
-    if (i > 500) assert.fail(`never: ${what}`);
-    await new Promise((r) => { setTimeout(r, 10); });
+  const end = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() > end) assert.fail(`never: ${what}`);
+    await new Promise((r) => { setTimeout(r, 1); });
   }
 }
 
@@ -59,11 +60,15 @@ async function fillAndHangUp(s, upstream) {
   await until(() => s.api.ws.size === 1, 'the tunnel opened');
   const [entry] = s.api.ws.open;
   const socket = /** @type {Socket} */ (upstream());
+  const tunnelled = /** @type {Socket} */ (entry.upstream);
+  const before = tunnelled.bytesRead;
   let sent = 0;
   while (entry.client.writableLength === 0) {
+    // One small chunk at a time, each taken by the gateway before the next: with more on the way it would
+    // stop reading from the upstream, and its end would stay unseen behind that.
     sent += 16_384;
-    await new Promise((r) => { socket.write(Buffer.alloc(16_384, 'x'), r); });
-    await new Promise((r) => { setImmediate(r); });
+    socket.write(Buffer.alloc(16_384, 'x'));
+    await until(() => tunnelled.bytesRead - before >= sent, 'the gateway took the chunk');
   }
   socket.end();
   await until(() => entry.upstream.readableEnded, 'the gateway saw the upstream end');

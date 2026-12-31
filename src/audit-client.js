@@ -37,6 +37,8 @@ export class AuditClient {
   /** Pause of the periodic flush after the target refused the gateway: doubles from the first to the second value. */
   static REFUSED_BACKOFF_MS = 5_000;
   static REFUSED_BACKOFF_CAP_MS = 300_000;
+  /** Between two passes of a drain that has less time left than the normal backoff. */
+  static DRAIN_PAUSE_MS = 500;
   /** Field lengths atc-audit accepts (its `src/http/schemas.js`). */
   static LIMITS = Object.freeze({ action: 120, kind: 32, id: 128, name: 200, ip: 45, userAgent: 512, requestId: 128 });
 
@@ -129,6 +131,9 @@ export class AuditClient {
       if (this.flushing) { await this.sleep(Math.min(50, Math.max(0, deadline - Date.now()))); continue; }
       await this.#flushAll({ deadline });
       if (this.refusal) return { pending: this.buffer.length, timedOut: false };
+      // Still pending: the next backoff would overrun the deadline. The time left is for a few spaced tries, not for a loop.
+      const rest = deadline - Date.now();
+      if (rest > 0 && this.buffer.length) await this.sleep(Math.min(AuditClient.DRAIN_PAUSE_MS, rest));
     }
     return { pending: this.buffer.length, timedOut: this.buffer.length > 0 };
   }
@@ -265,9 +270,15 @@ export class AuditClient {
     return /** @type {any} */ (out);
   }
 
-  /** The text of a string, number, boolean or bigint; undefined for anything else and for ''. @param {unknown} v @returns {string|undefined} */
+  /**
+   * The text of a string, number, boolean or bigint; undefined for anything else and for ''. A NUL and
+   * half a surrogate pair become U+FFFD: SQLite does not give them back as they were written, so the
+   * audit service refuses them (they would break its hash chain).
+   * @param {unknown} v @returns {string|undefined}
+   */
   static #text(v) {
-    return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint' ? String(v) || undefined : undefined;
+    if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean' && typeof v !== 'bigint') return undefined;
+    return String(v).replace(/[\0\p{Surrogate}]/gu, '\uFFFD') || undefined; // with `u` a whole pair is one character and does not match
   }
 
   /** At most `max` characters of a value's text, never ending in half a surrogate pair. @param {unknown} v @param {number} max */

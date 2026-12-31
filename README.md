@@ -83,7 +83,7 @@ npm run typecheck
 1. Match a route, else `404`.
 2. CORS: if the route has `cors` and the request is a preflight, answer `204` here. Otherwise remember to add `Access-Control-Allow-Origin` for allowed origins.
 3. Method allow-list → `405`.
-4. Rate limit per route and client IP (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After` on `429`).
+4. Rate limit per route and client IP (an IPv6 client counts by its /64) (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After` on `429`).
 5. `auth: "user"`: verify `Authorization: Bearer <jwt>` (ES256, issuer, audience, expiry) against the cached JWKS. On success the upstream receives `X-User-Id`, `X-User-Session`, `X-User-Email`, `X-User-Email-Verified`. Failure → `401` with `WWW-Authenticate`; JWKS unreachable → `503`.
 6. `policy`: ask the ratelimit service (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`; `429 RATE_LIMITED` or `BLOCKED`; `503 RATE_LIMIT_UNAVAILABLE` when the service is down and `failOpen` is false). Runs strictly after `auth`, never before — a request that fails JWT verification never reaches the policy check.
 7. `geo`: look up the client address in the geo service and set the `X-Geo-*` headers.
@@ -143,6 +143,7 @@ See [.env.example](.env.example). Nothing is required except the environment var
 |---|---|---|
 | `REQUEST_BUDGET_MS` | `150000` | Longest one proxied exchange may run, retries included. A route whose attempts × (`timeoutMs` + backoff) + `BODY_IDLE_TIMEOUT_MS` exceeds it is refused at startup and on reload (`route "…" may take … ms`). Attempts: `1 + retry.attempts` with a retry policy, otherwise one per upstream (the built-in retry of safe methods); backoff is 0, a retry goes out at once. 1000..900000. |
 | `BODY_IDLE_TIMEOUT_MS` | `30000` | Longest silence inside a request body (then `408 REQUEST_BODY_TIMEOUT`) or a response body (then the body is cut, `UPSTREAM_IDLE`). 100..600000. See [examples/body-idle-timeout.md](examples/body-idle-timeout.md). |
+| `CLIENT_IDLE_TIMEOUT_MS` | `120000` | Longest time a client may take nothing of a response that waits for it (a paused download). Then the exchange is cut and logged as `499`; the upstream's breaker is not touched. 100..3600000. |
 | `DATA_DIR` | `./data` | Where `breakers.json` is kept; created when missing. In Docker `/data` (a volume). |
 
 Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the refusal audit backlog may keep being delivered after SIGTERM. The force-exit budget is `REQUEST_BUDGET_MS` + `AUDIT_DRAIN_MS` + 5 000 = 160 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 165 000 ms (Docker stop budget 165 s) and must stay above it when you raise either. Route `timeoutMs` and `retry` attempts cannot outgrow it: every route's budget is checked against `REQUEST_BUDGET_MS` on each load. See [docs/READINESS.md](docs/READINESS.md).
@@ -151,6 +152,8 @@ Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`, milliseconds) is how long the
 
 For the general upgrade procedure (pull, `npm ci`, backup, restart, confirm readiness), see
 `atc-stack/docs/UPGRADE.md`. This section covers gateway-specific concerns only.
+
+**1.50**: per-client limits (the route `rateLimit` and policies with `subject: "ip"`) count an IPv6 client by its /64, so the subject sent to atc-ratelimit is now `ip:2001:db8:1:2::/64`; overrides of single IPv6 addresses must be set for that subject. An upstream that closes in the middle of a body counts as a breaker failure and is logged as `502`. New `CLIENT_IDLE_TIMEOUT_MS`: a client that pauses a download is no longer cut after `BODY_IDLE_TIMEOUT_MS`.
 
 **1.42**: new `REQUEST_BUDGET_MS` (default 150 000). A `routes.json` with a route whose attempts × (`timeoutMs` + backoff) + `BODY_IDLE_TIMEOUT_MS` exceeds it now fails startup and reload; the force-exit timer is `REQUEST_BUDGET_MS` + `AUDIT_DRAIN_MS` + 5 000 (was `UPSTREAM_TIMEOUT_MS` + `BODY_IDLE_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000). PM2 `kill_timeout` is 165 000 ms (was 75 000) and the Docker stop budget 165 s.
 

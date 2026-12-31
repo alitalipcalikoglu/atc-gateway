@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import Fastify from 'fastify';
+import { Address } from '../address.js';
 import { JwtError } from '../jwt-verifier.js';
 import { RateLimitUnavailable } from '../rate-limit-client.js';
 import { Metrics } from '../metrics.js';
@@ -62,7 +63,7 @@ export class GatewayApi {
     this.logger = logger;
     this.routesRevision = routesRevision;
     this.budget = new RetryBudget();
-    this.proxy = new Proxy({ serverName: config.serverName, defaultTimeoutMs: config.upstreamTimeoutMs, defaultBodyLimit: config.bodyLimit, bodyIdleTimeoutMs: config.bodyIdleTimeoutMs, budget: this.budget });
+    this.proxy = new Proxy({ serverName: config.serverName, defaultTimeoutMs: config.upstreamTimeoutMs, defaultBodyLimit: config.bodyLimit, bodyIdleTimeoutMs: config.bodyIdleTimeoutMs, clientIdleTimeoutMs: config.clientIdleTimeoutMs, budget: this.budget });
     this.limiter = new RateLimiter();
     this.metrics = new Metrics();
     this.ws = new WebSocketProxy(this.proxy, this.metrics);
@@ -292,9 +293,10 @@ export class GatewayApi {
     // CORS preflight is answered here; other requests get the headers on the way out.
     const origin = request.headers.origin;
     const corsOk = GatewayApi.#corsAllows(route, origin);
+    // Also without an Origin or with a refused one: a cache must not reuse that answer for an allowed origin.
+    if (Proxy.variesByOrigin(route)) reply.header('vary', 'Origin');
     if (corsOk) {
       reply.header('access-control-allow-origin', route.cors?.includes('*') ? '*' : /** @type {string} */ (origin));
-      if (!route.cors?.includes('*')) reply.header('vary', 'Origin');
       reply.header('access-control-expose-headers', 'Content-Length, Content-Range, Accept-Ranges, ETag, Location, X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After');
     }
     if (request.method === 'OPTIONS' && route.cors !== null && request.headers['access-control-request-method']) {
@@ -405,7 +407,7 @@ export class GatewayApi {
     /** @type {Record<string, string>} */
     const headers = {};
     const deny = (/** @type {number} */ status, /** @type {string} */ code, /** @type {string} */ message) => /** @type {const} */ ({ ok: false, status, code, message, headers });
-    const limit = this.limiter.hit(`${route.id}:${request.ip}`, route.rateLimit ?? this.config.rateLimitMax);
+    const limit = this.limiter.hit(`${route.id}:${Address.limitKey(request.ip)}`, route.rateLimit ?? this.config.rateLimitMax);
     headers['x-ratelimit-limit'] = String(route.rateLimit ?? this.config.rateLimitMax);
     headers['x-ratelimit-remaining'] = String(limit.remaining);
     if (!limit.allowed) {
@@ -574,7 +576,7 @@ export class GatewayApi {
   }
 
   /**
-   * The string the policy counts: the client IP, the authenticated user id, or the session of the
+   * The string the policy counts: the client address ({@link Address.limitKey}: an IPv6 client is its /64), the authenticated user id, or the session of the
    * verified token (stable across refreshes, so a new token is not a new budget). Never anything the
    * client chose: `user` and `key` exist only on routes that verify the token (RouteTable).
    * @param {'ip'|'user'|'key'} kind
@@ -584,7 +586,7 @@ export class GatewayApi {
   static #subject(kind, request, identity) {
     if (kind === 'user') return `user:${identity['x-user-id']}`;
     if (kind === 'key') return `key:${identity['x-user-session']}`;
-    return `ip:${request.ip}`;
+    return `ip:${Address.limitKey(request.ip)}`;
   }
 
   /** Every route needs at least one upstream answering its health path. */

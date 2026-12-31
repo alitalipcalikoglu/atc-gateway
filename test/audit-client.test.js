@@ -127,3 +127,17 @@ test('AuditClient: a buffer that overflows while a batch is on the wire loses no
   assert.equal(rig.stored.length, AuditClient.MAX_BUFFER + 5);
   assert.equal(rig.client.pendingCount(), 0);
 });
+
+test('AuditClient.clamp: a NUL and half a surrogate pair never reach the audit service, wherever they are', () => {
+  const bad = 'a\0b\ud800c';
+  const e = AuditClient.clamp({ action: 'x.y', actor: { type: 'ip', id: bad, name: bad }, target: { type: 'route', id: bad }, userAgent: bad, requestId: bad });
+  assert.deepEqual([e.actor?.id, e.actor?.name, e.target?.id, e.userAgent, e.requestId], Array(5).fill('a\uFFFDb\uFFFDc'));
+  assert.equal(AuditClient.clamp({ action: 'x.y', userAgent: 'ok \u{1F600}' }).userAgent, 'ok \u{1F600}');
+});
+
+test('AuditClient.drain: a failing audit service is asked a few times in the last second, not in a loop', async () => {
+  const rig = new Rig(() => 503, { sleep: undefined });
+  rig.client.record({ action: 'x.y' });
+  assert.deepEqual(await rig.client.drain({ timeoutMs: 700 }), { pending: 1, timedOut: true });
+  assert.ok(rig.requests.length <= 4, `${rig.requests.length} requests`);
+});

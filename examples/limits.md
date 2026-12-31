@@ -17,7 +17,7 @@ Retry-After: 37
 { "error": { "code": "RATE_LIMITED", "message": "too many requests" } }
 ```
 
-Counters are per gateway process and reset on a fixed one-minute window. Behind a CDN or load balancer list its addresses in `TRUSTED_PROXIES` so the client IP is the first address in `X-Forwarded-For`, from the right, that is not a proxy; with an empty list every user shares the balancer's address and one limit. Entries a client writes in front of the chain are ignored, so they do not open a new limit.
+An IPv6 client counts by its /64. Counters are per gateway process and reset on a fixed one-minute window. Behind a CDN or load balancer list its addresses in `TRUSTED_PROXIES` so the client IP is the first address in `X-Forwarded-For`, from the right, that is not a proxy; with an empty list every user shares the balancer's address and one limit. Entries a client writes in front of the chain are ignored, so they do not open a new limit.
 
 ## Body limit
 

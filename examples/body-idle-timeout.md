@@ -1,6 +1,6 @@
 # Body idle timeout
 
-`BODY_IDLE_TIMEOUT_MS` (default 30000) bounds the silence inside a body, in both directions.
+`BODY_IDLE_TIMEOUT_MS` (default 30000) bounds the silence of the sender inside a body, in both directions. `CLIENT_IDLE_TIMEOUT_MS` (default 120000) bounds how long a client may leave a response untaken.
 
 ## Scenario 1: a client that stops uploading
 
@@ -21,6 +21,16 @@ The upstream request is aborted and the exchange is logged and counted once.
 ## Scenario 2: an upstream that stops sending
 
 The upstream sent `200` and its headers, then stalls. After `BODY_IDLE_TIMEOUT_MS` the gateway cuts the stream: the client sees a truncated body (the status line was already sent), the access log records `status: 504`, `aborted: "idle"` (`UPSTREAM_IDLE`).
+
+An upstream that closes the connection in the middle of the body is recorded as `status: 502`, `aborted: "upstream"`. Both count as a failure for the [circuit breaker](upstream-failover.md).
+
+## Scenario 3: a client that pauses a download
+
+```bash
+curl https://api.example.com/api/media/files/film.mp4 -o film.mp4   # then Ctrl-Z, and fg a minute later
+```
+
+The gateway holds the upstream back while the client takes nothing, so the upstream is not silent and `BODY_IDLE_TIMEOUT_MS` does not run. The download continues when the client reads again. A client that takes nothing for `CLIENT_IDLE_TIMEOUT_MS` is cut: the access log records `status: 499`, `aborted: "client"`, and the breaker is not touched.
 
 ## What does not count
 

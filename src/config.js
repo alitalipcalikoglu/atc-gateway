@@ -33,6 +33,7 @@ export class Config {
     this.audit = v.audit;
     this.auditDrainMs = v.auditDrainMs;
     this.bodyIdleTimeoutMs = v.bodyIdleTimeoutMs;
+    this.clientIdleTimeoutMs = v.clientIdleTimeoutMs;
     this.requestBudgetMs = v.requestBudgetMs;
     this.dataDir = v.dataDir;
     Object.freeze(this);
@@ -96,6 +97,7 @@ export class Config {
       // A request body (client) or response body (upstream) that sends no byte for this long is cut:
       // 408 REQUEST_BODY_TIMEOUT before the upstream answered, UPSTREAM_IDLE once it did.
       bodyIdleTimeoutMs: r.integer('BODY_IDLE_TIMEOUT_MS', 30_000, { min: 100, max: 600_000 }),
+      clientIdleTimeoutMs: r.integer('CLIENT_IDLE_TIMEOUT_MS', 120_000, { min: 100, max: 3_600_000 }),
       // The longest one proxied exchange may run, retries included; routes that could exceed it are refused.
       // The default fits a 120 s upload route with one upstream and the default body idle limit.
       requestBudgetMs: r.integer('REQUEST_BUDGET_MS', 150_000, { min: 1_000, max: 900_000 }),

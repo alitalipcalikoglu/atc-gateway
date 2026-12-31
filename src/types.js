@@ -15,7 +15,8 @@
  * @property {number} bodyLimit             Default request body limit in bytes.
  * @property {number} upstreamTimeoutMs     Time to first response byte.
  * @property {number} auditDrainMs          Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
- * @property {number} bodyIdleTimeoutMs     Longest silence inside a request or response body (`BODY_IDLE_TIMEOUT_MS`).
+ * @property {number} bodyIdleTimeoutMs     Longest silence of the sender inside a request or response body (`BODY_IDLE_TIMEOUT_MS`).
+ * @property {number} clientIdleTimeoutMs   Longest time a client may take nothing of a response that waits for it (`CLIENT_IDLE_TIMEOUT_MS`).
  * @property {number} requestBudgetMs       Longest one proxied exchange may run, retries included (`REQUEST_BUDGET_MS`).
  * @property {string} dataDir               Directory for runtime state such as breakers.json (`DATA_DIR`).
  * @property {number} upstreamConnectTimeoutMs

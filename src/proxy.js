@@ -40,13 +40,14 @@ export class Proxy {
   static UPSTREAM_CODES = new Set(['UPSTREAM_UNREACHABLE', 'UPSTREAM_TIMEOUT', 'UPSTREAM_ERROR']);
 
   /**
-   * @param {{ serverName: string, defaultTimeoutMs: number, defaultBodyLimit: number, bodyIdleTimeoutMs?: number, budget?: RetryBudget }} o
+   * @param {{ serverName: string, defaultTimeoutMs: number, defaultBodyLimit: number, bodyIdleTimeoutMs?: number, clientIdleTimeoutMs?: number, budget?: RetryBudget }} o
    */
   constructor(o) {
     this.serverName = o.serverName;
     this.defaultTimeoutMs = o.defaultTimeoutMs;
     this.defaultBodyLimit = o.defaultBodyLimit;
     this.bodyIdleTimeoutMs = o.bodyIdleTimeoutMs ?? 30_000;
+    this.clientIdleTimeoutMs = o.clientIdleTimeoutMs ?? 120_000;
     this.budget = o.budget ?? new RetryBudget();
   }
 
@@ -111,6 +112,17 @@ export class Proxy {
     if (body) return { 'content-length': String(body.length) };
     if (received['transfer-encoding'] !== undefined) return { 'transfer-encoding': 'chunked' };
     return { 'content-length': received['content-length'] ?? '0' };
+  }
+
+  /** Whether the CORS headers of a route's answers depend on the request's Origin. @param {Route} route */
+  static variesByOrigin(route) {
+    return route.cors !== null && !route.cors.includes('*');
+  }
+
+  /** The upstream's `Vary` with `Origin` in it. @param {string|string[]|undefined} vary */
+  static withOrigin(vary) {
+    const fields = [vary ?? []].flat().join(',').split(',').map((s) => s.trim()).filter(Boolean);
+    return fields.includes('*') || fields.some((f) => f.toLowerCase() === 'origin') ? fields.join(', ') : [...fields, 'Origin'].join(', ');
   }
 
   /**
@@ -197,9 +209,13 @@ export class Proxy {
         // for themselves whether `attempt` actually has authority to move the breaker — a
         // ride-along or a stale probe silently has no effect on breaker state, only on telemetry
         // (`onUpstreamError` below always fires regardless, since the attempt genuinely happened).
+        // An answer that broke off or fell silent half way is a failure too (its status is 502 or 504 here);
+        // one the client left or did not take says nothing about the upstream.
         if (result.status >= 500) {
-          hooks.onUpstreamError(upstream, new Error(`upstream responded ${result.status}`));
+          hooks.onUpstreamError(upstream, new Error(result.aborted === 'upstream' ? 'upstream closed mid-body' : result.aborted === 'idle' ? 'upstream body stalled' : `upstream responded ${result.status}`));
           pool.fail(upstream, attempt, { onTransition });
+        } else if (result.aborted === 'client') {
+          pool.release(upstream, attempt, { onTransition });
         } else {
           pool.succeed(upstream, attempt, { onTransition });
         }
@@ -330,6 +346,7 @@ export class Proxy {
         reply.raw.off('close', onClientGone);
         const headers = this.responseHeaders(res.headers);
         if (route.headers) HeaderRewriter.applyResponse(route.headers.response, headers, vars);
+        if (Proxy.variesByOrigin(route)) headers.vary = Proxy.withOrigin(headers.vary);
         reply.code(status).headers(headers);
         let bytesOut = 0;
         let done = false;
@@ -340,17 +357,27 @@ export class Proxy {
           if (done) return;
           done = true;
           clearTimeout(idle);
+          clearTimeout(stall);
           reply.raw.off('close', onReplyClose);
-          resolve({ upstream, status: aborted === 'idle' ? 504 : status, bytesIn, bytesOut, aborted });
+          resolve({ upstream, status: aborted === 'idle' ? 504 : aborted === 'upstream' ? 502 : status, bytesIn, bytesOut, aborted });
         };
         // The timer above covered time-to-headers only; a body that sends nothing for
-        // BODY_IDLE_TIMEOUT_MS is cut (UPSTREAM_IDLE). Reset on every chunk.
+        // BODY_IDLE_TIMEOUT_MS is cut (UPSTREAM_IDLE). Reset on every chunk. While the client takes
+        // nothing the upstream is held back, not silent: then only CLIENT_IDLE_TIMEOUT_MS runs.
         const idle = setTimeout(() => {
+          if (counter.writableNeedDrain) return; // started again when the client takes data
           res.destroy();
           counter.destroy(new ProxyError(504, 'UPSTREAM_IDLE', `upstream body sent no data for ${idleMs}ms`));
           finish('idle');
         }, idleMs);
         idle.unref();
+        const stall = setTimeout(() => {
+          if (!counter.writableNeedDrain) return;
+          res.destroy();
+          counter.destroy(new ProxyError(504, 'CLIENT_IDLE', `client took no data for ${this.clientIdleTimeoutMs}ms`));
+          finish('client');
+        }, this.clientIdleTimeoutMs);
+        stall.unref();
         // The client leaving mid-response: the response socket closes before everything was written.
         const onReplyClose = () => { if (!reply.raw.writableFinished) { res.destroy(); finish('client'); } };
         reply.raw.on('close', onReplyClose);
@@ -359,7 +386,8 @@ export class Proxy {
           reply.send();
           return finish();
         }
-        const counter = new Transform({ transform(chunk, _e, cb) { bytesOut += chunk.length; idle.refresh(); cb(null, chunk); } });
+        const counter = new Transform({ transform(chunk, _e, cb) { bytesOut += chunk.length; idle.refresh(); stall.refresh(); cb(null, chunk); } });
+        counter.on('drain', () => { if (!done) idle.refresh(); });
         res.on('error', (err) => { counter.destroy(err); finish('upstream'); });
         res.on('end', () => finish());
         res.on('close', () => { if (!res.complete) counter.destroy(new ProxyError(502, 'UPSTREAM_ERROR', 'upstream closed mid-body')); finish(res.complete ? undefined : 'upstream'); });

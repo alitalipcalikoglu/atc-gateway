@@ -27,7 +27,7 @@ Create the policies in the ratelimit service (or the console), then reference th
 | Field | Meaning |
 |---|---|
 | `name` | Policy name in the ratelimit service. A missing policy counts as "service unavailable" (see below), so create it before deploying the route. |
-| `subject` | `ip` (default): client address. `user`: the authenticated user id (`auth: "user"` required). `key`: the session behind the verified access token (`auth: "user"` required), so each signed-in device has its own budget; refreshing the token does not start a new one. |
+| `subject` | `ip` (default): client address, an IPv6 client by its /64 (`ip:2001:db8:1:2::/64`), since one subscriber owns the whole /64. `user`: the authenticated user id (`auth: "user"` required). `key`: the session behind the verified access token (`auth: "user"` required), so each signed-in device has its own budget; refreshing the token does not start a new one. |
 | `cost` | Units per request, default 1. Heavier endpoints can charge more against the same policy. |
 | `failOpen` | **Required, no default** — decide explicitly per route. `true`: when the ratelimit service is unreachable, times out or answers 5xx, the request goes through and `gateway_dependency_errors_total{dependency="ratelimit"}` increments. `false`: the client gets `503 RATE_LIMIT_UNAVAILABLE` with `Retry-After: 5`. Use `false` for security limits (login, signup, codes), `true` for capacity limits. A public route (`subject: "ip"`, no `auth: "user"`) with `failOpen: true` logs a startup warning — it means abuse protection disappears while ratelimit is down; not a startup failure, just something to consciously accept. |
 

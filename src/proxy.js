@@ -36,6 +36,8 @@ const BODYLESS_STATUS = new Set([204, 205, 304]);
  */
 export class Proxy {
   static RETRY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+  /** Held back by the client for this long in all, an answer that breaks off is not held against the upstream: it may have hit its own write timeout. */
+  static HELD_MS = 1_000;
   static CONNECT_ERRORS = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EHOSTUNREACH', 'ETIMEDOUT', 'EAI_AGAIN', 'EPIPE']);
   static UPSTREAM_CODES = new Set(['UPSTREAM_UNREACHABLE', 'UPSTREAM_TIMEOUT', 'UPSTREAM_ERROR']);
 
@@ -210,8 +212,10 @@ export class Proxy {
         // ride-along or a stale probe silently has no effect on breaker state, only on telemetry
         // (`onUpstreamError` below always fires regardless, since the attempt genuinely happened).
         // An answer that broke off or fell silent half way is a failure too (its status is 502 or 504 here);
-        // one the client left or did not take says nothing about the upstream.
-        if (result.status >= 500) {
+        // one the client left, did not take or held back until the upstream gave up says nothing about the upstream.
+        if (result.aborted === 'upstream' && result.held) {
+          pool.release(upstream, attempt, { onTransition });
+        } else if (result.status >= 500) {
           hooks.onUpstreamError(upstream, new Error(result.aborted === 'upstream' ? 'upstream closed mid-body' : result.aborted === 'idle' ? 'upstream body stalled' : `upstream responded ${result.status}`));
           pool.fail(upstream, attempt, { onTransition });
         } else if (result.aborted === 'client') {
@@ -296,7 +300,7 @@ export class Proxy {
    * @param {string} path
    * @param {Record<string, string>} extraHeaders
    * @param {{ hasBody: boolean, bodyLimit: number, timeoutMs: number, body: Buffer|null, retryStatus: ((status: number) => boolean)|null, vars: import('./header-rewriter.js').HeaderVars }} o
-   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, aborted?: 'client'|'upstream'|'idle' }>}
+   * @returns {Promise<{ upstream: Upstream, status: number, bytesIn: number, bytesOut: number, aborted?: 'client'|'upstream'|'idle', held: boolean }>} `held`: the client kept the response waiting.
    */
   #attempt(request, reply, route, upstream, path, extraHeaders, { hasBody, bodyLimit, timeoutMs, body, retryStatus, vars }) {
     return new Promise((resolve, reject) => {
@@ -359,20 +363,24 @@ export class Proxy {
           clearTimeout(idle);
           clearTimeout(stall);
           reply.raw.off('close', onReplyClose);
-          resolve({ upstream, status: aborted === 'idle' ? 504 : aborted === 'upstream' ? 502 : status, bytesIn, bytesOut, aborted });
+          resolve({ upstream, status: aborted === 'idle' ? 504 : aborted === 'upstream' ? 502 : status, bytesIn, bytesOut, aborted, held: heldMs + (heldSince && holding() ? Date.now() - heldSince : 0) >= Proxy.HELD_MS });
         };
+        // The client holds the response back while the gateway's buffers for it are full.
+        const holding = () => counter.writableNeedDrain || counter.readableLength >= counter.readableHighWaterMark;
+        let heldMs = 0;
+        let heldSince = 0;
         // The timer above covered time-to-headers only; a body that sends nothing for
-        // BODY_IDLE_TIMEOUT_MS is cut (UPSTREAM_IDLE). Reset on every chunk. While the client takes
+        // BODY_IDLE_TIMEOUT_MS is cut (UPSTREAM_IDLE). Reset on every chunk that arrives. While the client takes
         // nothing the upstream is held back, not silent: then only CLIENT_IDLE_TIMEOUT_MS runs.
         const idle = setTimeout(() => {
-          if (counter.writableNeedDrain) return; // started again when the client takes data
+          if (holding()) return void idle.refresh();
           res.destroy();
           counter.destroy(new ProxyError(504, 'UPSTREAM_IDLE', `upstream body sent no data for ${idleMs}ms`));
           finish('idle');
         }, idleMs);
         idle.unref();
         const stall = setTimeout(() => {
-          if (!counter.writableNeedDrain) return;
+          if (!holding()) return void stall.refresh();
           res.destroy();
           counter.destroy(new ProxyError(504, 'CLIENT_IDLE', `client took no data for ${this.clientIdleTimeoutMs}ms`));
           finish('client');
@@ -386,7 +394,17 @@ export class Proxy {
           reply.send();
           return finish();
         }
-        const counter = new Transform({ transform(chunk, _e, cb) { bytesOut += chunk.length; idle.refresh(); stall.refresh(); cb(null, chunk); } });
+        const counter = new Transform({
+          // Called when the client has room for the next chunk, not when the chunk arrives.
+          transform(chunk, _e, cb) {
+            bytesOut += chunk.length;
+            stall.refresh();
+            if (heldSince) heldMs += Date.now() - heldSince;
+            cb(null, chunk);
+            heldSince = holding() ? Date.now() : 0;
+          },
+        });
+        res.on('data', () => { if (!done) idle.refresh(); });
         counter.on('drain', () => { if (!done) idle.refresh(); });
         res.on('error', (err) => { counter.destroy(err); finish('upstream'); });
         res.on('end', () => finish());

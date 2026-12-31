@@ -67,6 +67,45 @@ test('an upstream that falls silent after a client pause is still cut and counte
   } finally { await gw.close(); }
 });
 
+test('a slowly dripping upstream is not silent because the client stopped reading', async () => {
+  /** @type {import('node:http').ServerResponse|undefined} */ let toClient;
+  /** @type {NodeJS.Timeout|undefined} */ let timer;
+  let drips = 0;
+  const gw = await setup((_req, res) => {
+    res.writeHead(200);
+    // Once the client's socket is full, 80 KB more fill the gateway's outgoing buffer (64 KB) but not its
+    // incoming one: the drips that follow arrive, yet cannot be passed on.
+    let extra = 5;
+    timer = setInterval(() => {
+      if (!toClient?.writableNeedDrain) res.write(Buffer.alloc(16_384));
+      else if (extra > 0) { extra -= 1; res.write(Buffer.alloc(16_384)); }
+      else { drips += 1; res.write('drip'); }
+    }, 2);
+  }, { BODY_IDLE_TIMEOUT_MS: '150' });
+  gw.app.server.on('request', (_req, res) => { toClient = res; });
+  const req = request(gw.url, (res) => { res.pause(); });
+  try {
+    req.on('error', () => {});
+    req.end();
+    for (let i = 0; i < 500 && drips === 0; i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.ok(drips > 0, 'the client is full');
+    await new Promise((r) => { setTimeout(r, 600); });
+    assert.equal(gw.breaker(), 'closed');
+  } finally { clearInterval(timer); req.destroy(); await gw.close(); }
+});
+
+test('an upstream that gives up on a client that held it back is not taken out of rotation', async () => {
+  const gw = await setup((_req, res) => {
+    res.writeHead(200, { 'content-length': SIZE });
+    res.write(Buffer.alloc(SIZE / 2));
+    setTimeout(() => res.destroy(), 1_300); // its write timeout
+  });
+  try {
+    assert.equal((await pausingGet(gw.url, 1_800)).complete, false);
+    assert.equal(gw.breaker(), 'closed');
+  } finally { await gw.close(); }
+});
+
 test('an upstream that closes mid-body is a failure for the breaker, the metrics and the access record', async () => {
   const gw = await setup((_req, res) => { res.writeHead(200, { 'content-length': 100 }); res.write('part'); setTimeout(() => res.destroy(), 20); }, { METRICS_TOKEN: 'm'.repeat(40) });
   try {

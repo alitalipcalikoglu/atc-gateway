@@ -30,7 +30,7 @@ An upstream that closes the connection in the middle of the body is recorded as 
 curl https://api.example.com/api/media/files/film.mp4 -o film.mp4   # then Ctrl-Z, and fg a minute later
 ```
 
-The gateway holds the upstream back while the client takes nothing, so the upstream is not silent and `BODY_IDLE_TIMEOUT_MS` does not run. The download continues when the client reads again. A client that takes nothing for `CLIENT_IDLE_TIMEOUT_MS` is cut: the access log records `status: 499`, `aborted: "client"`, and the breaker is not touched.
+The gateway holds the upstream back while the client takes nothing, so the upstream is not silent and `BODY_IDLE_TIMEOUT_MS` does not run. The download continues when the client reads again. A client that takes nothing for `CLIENT_IDLE_TIMEOUT_MS` is cut: the access log records `status: 499`, `aborted: "client"`, and the breaker is not touched. An upstream that gives up first (its own write timeout) after the client held it back for a second or more in all is logged as `502`, and does not count for the breaker either.
 
 ## What does not count
 

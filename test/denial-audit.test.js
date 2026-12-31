@@ -58,6 +58,8 @@ test('DenialAudit: one event per route, reason and client per window, the next o
   d.denied('unauthorized', req('198.51.100.2'), route, 401);
   d.denied('rate_limited', req('198.51.100.1'), route, 429);
   assert.equal(a.client.buffer.length, 3, 'one per client and per reason');
+  for (let i = 1; i <= 5; i += 1) d.denied('unauthorized', req(`2001:db8:1:2::${i}`), route, 401);
+  assert.deepEqual([a.client.buffer.length, a.client.buffer.at(-1)?.actor?.id], [4, '2001:db8:1:2::1'], 'one IPv6 /64 is one client; the event names the full address');
   t += 11_000;
   d.denied('unauthorized', req('198.51.100.1'), route, 401);
   const last = a.client.buffer.at(-1);

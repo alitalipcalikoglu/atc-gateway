@@ -1,3 +1,4 @@
+import { Address } from './address.js';
 /**
  * What the edge refused, as audit events: `atc-gateway.request.denied` (401, 413, 429 and blocked clients)
  * and `atc-gateway.routes.reload`. A scan or a broken client can produce thousands of refusals a minute, so
@@ -27,7 +28,7 @@ export class DenialAudit {
    */
   denied(reason, request, route, status) {
     if (!this.client.enabled) return;
-    const key = `${route?.id ?? '-'}|${reason}|${request.ip}`;
+    const key = `${route?.id ?? '-'}|${reason}|${Address.limitKey(request.ip)}`;
     const now = this.now();
     const prev = this.seen.get(key);
     if (prev && now - prev.at < this.windowMs) { prev.left += 1; return; }

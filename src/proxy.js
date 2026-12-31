@@ -23,7 +23,8 @@ export class ProxyError extends Error {
 
 /** Headers that must not travel end to end (RFC 9110 §7.6.1) plus ones the gateway owns. */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection']);
-const STRIP_FROM_CLIENT = new Set(['host', 'forwarded', 'x-real-ip', 'x-client-ip', 'x-client-user-agent', 'via', 'expect']);
+// `content-length` too: the gateway frames the body it sends itself (see Proxy.framing).
+const STRIP_FROM_CLIENT = new Set(['host', 'content-length', 'forwarded', 'x-real-ip', 'x-client-ip', 'x-client-user-agent', 'via', 'expect']);
 const STRIP_FROM_UPSTREAM = new Set(['server', 'x-powered-by']);
 const BODYLESS_STATUS = new Set([204, 205, 304]);
 
@@ -60,7 +61,7 @@ export class Proxy {
   }
 
   /**
-   * Build the header set sent upstream, route rewrite rules applied last.
+   * Build the header set sent upstream, route rewrite rules applied last. Body framing is not part of it.
    * @param {import('./types.js').EdgeRequest} request
    * @param {Route} route
    * @param {Upstream} upstream
@@ -93,6 +94,23 @@ export class Proxy {
     Object.assign(out, extra);
     if (route.headers) HeaderRewriter.applyRequest(route.headers.request, out, Proxy.vars(request, extra));
     return out;
+  }
+
+  /**
+   * The framing header of the body sent upstream, always explicit. Node adds none by itself to a GET,
+   * HEAD, OPTIONS or DELETE, and a body without one is read by the upstream as the next request on the
+   * shared keep-alive connection. It comes from the body as the gateway received it, never from what the
+   * client's `Connection` header or a rewrite rule leaves over. (The HTTP parser refuses a request with
+   * both headers, and one whose body does not match its content-length.)
+   * @param {import('node:http').IncomingHttpHeaders} received
+   * @param {{ hasBody: boolean, body: Buffer|null }} o  `body`: a replayable body that was read up front.
+   * @returns {Record<string, string>}
+   */
+  static framing(received, { hasBody, body }) {
+    if (!hasBody) return {};
+    if (body) return { 'content-length': String(body.length) };
+    if (received['transfer-encoding'] !== undefined) return { 'transfer-encoding': 'chunked' };
+    return { 'content-length': received['content-length'] ?? '0' };
   }
 
   /**
@@ -279,7 +297,7 @@ export class Proxy {
         err.bodyStarted = bodyStarted;
         reject(err);
       };
-      const req = upstream.request({ method: request.method, path, headers: this.requestHeaders(request, route, upstream, extraHeaders) });
+      const req = upstream.request({ method: request.method, path, headers: { ...this.requestHeaders(request, route, upstream, extraHeaders), ...Proxy.framing(request.headers, { hasBody, body }) } });
       reply.raw.once('close', onClientGone);
       const timer = setTimeout(() => {
         const err = /** @type {ProxyError & { clientStalled?: boolean }} */ (new ProxyError(504, 'UPSTREAM_TIMEOUT', `upstream did not respond within ${timeoutMs}ms`));
